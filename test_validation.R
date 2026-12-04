@@ -186,4 +186,114 @@ ok("update code runs and reproduces bounds",
 ut <- tryCatch(as.data.frame(gsBoundSummary(y, ratio = 1)), error = function(e) e)
 ok("gsBoundSummary on updated design runs", !inherits(ut, "error"))
 
+cat("\n=== 9. Sample size re-estimation (SSR) via ssr_reestimate & ssr_code ===\n")
+n_fix_ssr <- nEvents(hr = 0.7, alpha = 0.025, beta = 0.1)
+d_ssr <- gsDesign(k = 2, test.type = 1, alpha = 0.025, beta = 0.1,
+                  sfu = sfLDOF, timing = 0.5, n.fix = n_fix_ssr,
+                  delta1 = log(0.7))
+cat("SSR base 2-stage design: n.fix =", round(n_fix_ssr, 2),
+    "planned stage-1 =", round(d_ssr$n.I[1], 2),
+    "planned total =", round(d_ssr$n.I[2], 2), "\n")
+
+res_low <- ssr_reestimate(d_ssr, z1 = 0.5, cpadj = c(0.5, 0.9),
+                          maxinc = 2, beta = 0.1, z2 = z2NC)
+ok("outside promising zone (low z1=0.5) stays at planned total",
+   abs(res_low$total_info - res_low$planned_total_info) < 1e-6 &&
+   abs(res_low$stage2_info - res_low$planned_stage2_info) < 1e-6)
+
+res_high <- ssr_reestimate(d_ssr, z1 = 2.5, cpadj = c(0.5, 0.9),
+                           maxinc = 2, beta = 0.1, z2 = z2NC)
+ok("outside promising zone (high z1=2.5) stays at planned total",
+   abs(res_high$total_info - res_high$planned_total_info) < 1e-6)
+
+res_pz <- ssr_reestimate(d_ssr, z1 = 1.5, cpadj = c(0.5, 0.9),
+                         maxinc = 2, beta = 0.1, z2 = z2NC)
+cat("Promising zone (z1=1.5): CP =", round(res_pz$cp, 4),
+    "planned stage-2 =", round(res_pz$planned_stage2_info, 2),
+    "re-est stage-2 =", round(res_pz$stage2_info, 2),
+    "planned total =", round(res_pz$planned_total_info, 2),
+    "re-est total =", round(res_pz$total_info, 2), "\n")
+ok("inside promising zone (z1=1.5) increases stage-2 and total events",
+   res_pz$stage2_info > res_pz$planned_stage2_info &&
+   res_pz$total_info > res_pz$planned_total_info &&
+   res_pz$total_info <= 2 * res_pz$planned_total_info + 1e-6)
+
+res_cap <- ssr_reestimate(d_ssr, z1 = 1.45, cpadj = c(0.5, 0.9),
+                          maxinc = 2, beta = 0.1, z2 = z2NC)
+ok("promising zone respects maxinc = 2 cap",
+   abs(res_cap$total_info - 2 * res_cap$planned_total_info) < 1e-6)
+
+res_cap15 <- ssr_reestimate(d_ssr, z1 = 1.5, cpadj = c(0.5, 0.9),
+                            maxinc = 1.5, beta = 0.1, z2 = z2NC)
+ok("promising zone respects maxinc = 1.5 cap",
+   abs(res_cap15$total_info - 1.5 * res_cap15$planned_total_info) < 1e-6)
+
+ok("Power.ssrCP returns Type I error <= 0.026 and power >= 0.9",
+   !is.null(res_pz$power) &&
+   res_pz$power$Power[1] <= 0.026 && res_pz$power$Power[2] >= 0.9)
+
+res_z2z <- ssr_reestimate(d_ssr, z1 = 1.5, cpadj = c(0.5, 0.9),
+                          maxinc = 2, beta = 0.1, z2 = z2Z)
+res_z2f <- ssr_reestimate(d_ssr, z1 = 1.5, cpadj = c(0.5, 0.9),
+                          maxinc = 2, beta = 0.1, z2 = z2Fisher)
+ok("z2Z and z2Fisher combination tests run",
+   is.finite(res_z2z$total_info) && is.finite(res_z2f$total_info))
+
+# Observed HR input & survival translation using build_design() TTE paths.
+res_tte_hr <- ssr_reestimate(b_tte$design, hr_obs = 0.80,
+                             cpadj = c(0.5, 0.9), maxinc = 2, beta = 0.1,
+                             z2 = z2NC, design_info = b_tte$info,
+                             design_params = base_p)
+cat("TTE (gsSurv) at obs HR=0.80 (z1=", round(res_tte_hr$z1, 3),
+    "): events", round(res_tte_hr$planned_total_info, 1), "->",
+    round(res_tte_hr$total_info, 1),
+    "| N(fixed T)=", round(res_tte_hr$survival$n_fixed_dur, 1),
+    "| T(fixed rate)=", round(res_tte_hr$survival$T_extended, 1), "\n")
+ok("TTE survival translation computes patients and study duration",
+   !is.null(res_tte_hr$survival) &&
+   res_tte_hr$total_info > res_tte_hr$planned_total_info &&
+   res_tte_hr$survival$n_fixed_dur > res_tte_hr$survival$n_planned &&
+   res_tte_hr$survival$T_extended > res_tte_hr$survival$T_planned)
+
+res_ev_ssr <- ssr_reestimate(b_ev$design, z1 = 1.5,
+                             cpadj = c(0.5, 0.9), maxinc = 2, beta = 0.1,
+                             z2 = z2NC, design_info = b_ev$info,
+                             design_params = p_ev)
+ok("TTE events-mode (nSurvival) survival translation runs",
+   !is.null(res_ev_ssr$survival) &&
+   res_ev_ssr$survival$n_fixed_dur > res_ev_ssr$survival$n_planned &&
+   res_ev_ssr$survival$T_extended > res_ev_ssr$survival$T_planned)
+
+res_cal_ssr <- ssr_reestimate(b_cal$design, z1 = 1.75,
+                              cpadj = c(0.5, 0.9), maxinc = 2, beta = 0.1,
+                              z2 = z2NC, design_info = b_cal$info,
+                              design_params = p_cal)
+ok("TTE calendar-mode (gsSurvCalendar) survival translation runs",
+   !is.null(res_cal_ssr$survival) &&
+   res_cal_ssr$survival$n_fixed_dur > res_cal_ssr$survival$n_planned)
+
+err_3stage <- tryCatch(ssr_reestimate(x, z1 = 1.5), error = function(e) e)
+ok("k != 2 design is rejected with k = 2 message",
+   inherits(err_3stage, "error") && grepl("k = 2", conditionMessage(err_3stage)))
+
+# Generated ssr_code() must parse and reproduce the ssrCP result.
+sc <- ssr_code(d_ssr, z1 = 1.5, cpadj = c(0.5, 0.9), maxinc = 2,
+               beta = 0.1, z2 = z2NC)
+env3 <- new.env()
+ev3 <- tryCatch({ eval(parse(text = sc), envir = env3); env3$ssr },
+                error = function(e) e)
+ok("ssr_code runs and reproduces ssrCP n2 and CP",
+   !inherits(ev3, "error") &&
+   abs(ev3$dat$n2 - res_pz$total_info) < 1e-6 &&
+   abs(ev3$dat$CP - res_pz$cp) < 1e-6)
+
+sc_hr <- ssr_code(b_tte$design, hr_obs = 0.80, cpadj = c(0.5, 0.9),
+                  maxinc = 2, beta = 0.1, z2 = "z2NC")
+env4 <- new.env()
+ev4 <- tryCatch({ eval(parse(text = sc_hr), envir = env4); env4$ssr },
+                error = function(e) e)
+ok("ssr_code with observed HR runs and reproduces ssrCP n2",
+   !inherits(ev4, "error") &&
+   abs(ev4$dat$n2 - res_tte_hr$total_info) < 1e-4)
+
 cat("\nDone.\n")

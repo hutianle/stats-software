@@ -391,6 +391,483 @@ update_design_bounds <- function(d, fracs, spend_all_final = FALSE) {
 }
 
 # ---------------------------------------------------------------------------
+# Sample size re-estimation (SSR)
+# ---------------------------------------------------------------------------
+COMBINATION_TESTS <- c(
+  "Inverse normal (z2NC)"      = "z2NC",
+  "Sufficient statistic (z2Z)" = "z2Z",
+  "Fisher (z2Fisher)"          = "z2Fisher"
+)
+
+combination_test_fn <- function(z2) {
+  if (is.function(z2)) return(z2)
+  switch(as.character(z2),
+    "z2NC"     = gsDesign::z2NC,
+    "z2Z"      = gsDesign::z2Z,
+    "z2Fisher" = gsDesign::z2Fisher,
+    stop("Unsupported combination test: ", z2)
+  )
+}
+
+combination_test_name <- function(z2) {
+  if (is.character(z2) && length(z2) == 1L && z2 %in% COMBINATION_TESTS) {
+    return(z2)
+  }
+  ns <- asNamespace("gsDesign")
+  for (nm in unname(COMBINATION_TESTS)) {
+    if (exists(nm, envir = ns, inherits = FALSE) &&
+        identical(z2, get(nm, envir = ns))) {
+      return(nm)
+    }
+  }
+  "z2NC"
+}
+
+combination_test_label <- function(nm) {
+  switch(nm,
+    "z2NC"     = "inverse normal combination test (z2NC)",
+    "z2Z"      = "sufficient statistic (z2Z)",
+    "z2Fisher" = "Fisher combination test (z2Fisher)",
+    nm
+  )
+}
+
+is_survival_design <- function(design, design_info = NULL) {
+  inherits(design, "gsSurv") ||
+    isTRUE(design_info$events_mode) ||
+    (!is.null(design$nFixSurv) && is.numeric(design$nFixSurv) &&
+       length(design$nFixSurv) == 1L && design$nFixSurv > 0)
+}
+
+# Derive interim Z-statistic from an observed hazard ratio using gsDesign::hrn2z.
+hr_to_z1 <- function(design, hr_obs, ratio = NULL, hr0 = NULL, hr1 = NULL) {
+  if (is.null(hr_obs) || !is.numeric(hr_obs) || length(hr_obs) != 1L ||
+      is.na(hr_obs) || hr_obs <= 0) {
+    stop("Observed hazard ratio must be a positive number.")
+  }
+  r <- if (!is.null(ratio)) ratio else if (!is.null(design$ratio)) design$ratio else 1
+  h0 <- if (!is.null(hr0)) hr0 else if (!is.null(design$hr0)) design$hr0 else 1
+  h1 <- if (!is.null(hr1)) hr1
+        else if (!is.null(design$delta1) && design$delta1 != 0) exp(design$delta1)
+        else 0.7
+  as.numeric(gsDesign::hrn2z(hr = hr_obs, n = design$n.I[1],
+                              ratio = r, hr0 = h0, hr1 = h1))
+}
+
+# Translate re-estimated total events into patients and study duration using
+# the app's survival machinery (gsSurv / gsSurvCalendar / nSurvival).
+ssr_survival_translation <- function(design, total_events, design_info = NULL,
+                                     design_params = NULL) {
+  if (!is_survival_design(design, design_info)) return(NULL)
+  is_gssurv <- inherits(design, "gsSurv")
+  events_planned <- design$n.I[design$k]
+  events_stage1 <- design$n.I[1]
+  extra_events <- total_events - events_planned
+  time_units <- if (!is.null(design_info$time_units)) design_info$time_units
+                else if (!is.null(design_params$time_units)) design_params$time_units
+                else "Time units"
+
+  if (is_gssurv) {
+    n_planned <- max(design$N)
+    T_planned <- design$T[design$k]
+    R_vec <- as.numeric(design$R)
+    minfup <- design$minfup
+    gamma_vec <- as.numeric(design$gamma)
+    ratio <- design$ratio
+    lambdaC <- design$lambdaC
+    hr <- exp(design$delta1)
+    hr0 <- design$hr0
+    eta <- design$etaC
+    n_ia1 <- design$N[1]
+    T_ia1 <- design$T[1]
+  } else {
+    # events_mode (nSurvival + gsDesign)
+    n_planned <- design$nFixSurv * (events_planned / design$n.fix)
+    T_planned <- if (!is.null(design_params$study_duration)) design_params$study_duration else NA_real_
+    R_vec <- if (!is.null(design_params$enroll_duration)) design_params$enroll_duration else NA_real_
+    minfup <- if (!is.na(T_planned) && !is.na(R_vec)) max(0, T_planned - R_vec) else NA_real_
+    gamma_vec <- if (!is.na(R_vec) && R_vec > 0) n_planned / R_vec else NA_real_
+    ratio <- if (!is.null(design_info$ratio)) design_info$ratio
+             else if (!is.null(design_params$ratio)) design_params$ratio else 1
+    lambdaC <- if (!is.null(design_info$lambdaC)) design_info$lambdaC else NA_real_
+    hr <- if (!is.null(design_params$hr)) design_params$hr else exp(design$delta1)
+    hr0 <- if (!is.null(design$hr0)) design$hr0 else 1
+    eta <- if (!is.null(design_params$eta)) design_params$eta else 0
+    n_ia1 <- NA_real_
+    T_ia1 <- NA_real_
+  }
+
+  # Early stop at IA1
+  if (total_events <= events_stage1 + 1e-6 && total_events < events_planned - 1e-6) {
+    return(list(
+      time_units = time_units,
+      events_planned = events_planned,
+      events_adapted = total_events,
+      extra_events = extra_events,
+      n_planned = n_planned,
+      T_planned = T_planned,
+      n_fixed_dur = n_ia1,
+      extra_patients_fixed_dur = if (!is.na(n_ia1)) n_ia1 - n_planned else NA_real_,
+      gamma_fixed_dur = gamma_vec,
+      T_extended = T_ia1,
+      extra_duration = if (!is.na(T_ia1) && !is.na(T_planned)) T_ia1 - T_planned else NA_real_,
+      n_extended = n_ia1,
+      extra_patients_extended = if (!is.na(n_ia1)) n_ia1 - n_planned else NA_real_
+    ))
+  }
+
+  # Unchanged (outside promising zone)
+  if (abs(extra_events) < 1e-6) {
+    return(list(
+      time_units = time_units,
+      events_planned = events_planned,
+      events_adapted = total_events,
+      extra_events = 0,
+      n_planned = n_planned,
+      T_planned = T_planned,
+      n_fixed_dur = n_planned,
+      extra_patients_fixed_dur = 0,
+      gamma_fixed_dur = gamma_vec,
+      T_extended = T_planned,
+      extra_duration = 0,
+      n_extended = n_planned,
+      extra_patients_extended = 0
+    ))
+  }
+
+  # Translation 1: Hold study duration T and accrual duration R fixed; scale
+  # enrollment rate gamma (proportional to target events under nSurv/eEvents).
+  scale_factor <- total_events / events_planned
+  n_fixed_dur <- n_planned * scale_factor
+  extra_patients_fixed_dur <- n_fixed_dur - n_planned
+  gamma_fixed_dur <- gamma_vec * scale_factor
+
+  # Translation 2: Hold enrollment rate gamma and minimum follow-up fixed;
+  # extend accrual duration R (and total study duration T) via nSurv(beta=NULL).
+  T_extended <- NA_real_
+  extra_duration <- NA_real_
+  n_extended <- NA_real_
+  extra_patients_extended <- NA_real_
+  can_solve_dur <- !any(is.na(c(lambdaC, R_vec, minfup, gamma_vec))) &&
+                   all(R_vec > 0) && all(gamma_vec > 0)
+  if (can_solve_dur) {
+    sol <- tryCatch({
+      eval_d <- function(extra_R) {
+        R_new <- R_vec
+        R_new[length(R_new)] <- R_new[length(R_new)] + extra_R
+        T_new <- sum(R_new) + minfup
+        ns <- gsDesign::nSurv(lambdaC = lambdaC, hr = hr, hr0 = hr0,
+                              eta = eta, gamma = gamma_vec, R = R_new,
+                              T = T_new, minfup = minfup, ratio = ratio,
+                              beta = NULL)
+        list(diff = ns$d - total_events, T_new = T_new, n_new = ns$n)
+      }
+      hi <- max(50, sum(R_vec) * 4, T_planned * 4)
+      while (eval_d(hi)$diff < 0 && hi < 1e5) hi <- hi * 2
+      if (eval_d(hi)$diff >= 0) {
+        root <- stats::uniroot(function(x) eval_d(x)$diff,
+                               interval = c(0, hi))$root
+        eval_d(root)
+      } else NULL
+    }, error = function(e) NULL)
+    if (!is.null(sol)) {
+      T_extended <- sol$T_new
+      extra_duration <- T_extended - T_planned
+      n_extended <- sol$n_new
+      extra_patients_extended <- n_extended - n_planned
+    }
+  }
+
+  list(
+    time_units = time_units,
+    events_planned = events_planned,
+    events_adapted = total_events,
+    extra_events = extra_events,
+    n_planned = n_planned,
+    T_planned = T_planned,
+    n_fixed_dur = n_fixed_dur,
+    extra_patients_fixed_dur = extra_patients_fixed_dur,
+    gamma_fixed_dur = gamma_fixed_dur,
+    T_extended = T_extended,
+    extra_duration = extra_duration,
+    n_extended = n_extended,
+    extra_patients_extended = extra_patients_extended
+  )
+}
+
+# Wrapper around gsDesign::ssrCP() for 2-stage designs.
+# Accepts either interim standardized z1 or observed hazard ratio hr_obs.
+ssr_reestimate <- function(design, z1 = NULL, cpadj = c(0.5, 1 - beta),
+                           maxinc = 2, beta = design$beta, z2 = z2NC,
+                           hr_obs = NULL, design_info = NULL,
+                           design_params = NULL) {
+  if (is.null(design) || !inherits(design, "gsDesign")) {
+    stop("design must be a gsDesign object.")
+  }
+  if (design$k != 2L) {
+    stop("This SSR implementation covers 2-stage designs only (ssrCP requires k = 2).")
+  }
+  if (is.null(beta) || !is.numeric(beta) || length(beta) != 1L ||
+      is.na(beta) || beta <= 0 || beta >= 1) {
+    stop("Target beta (1 - target conditional power) must be between 0 and 1.")
+  }
+  if (is.null(cpadj) || !is.numeric(cpadj) || length(cpadj) != 2L ||
+      any(is.na(cpadj)) || cpadj[1] <= 0 || cpadj[2] >= 1 ||
+      cpadj[1] >= cpadj[2]) {
+    stop("Promising-zone range cpadj must be two increasing values strictly between 0 and 1.")
+  }
+  if (is.null(maxinc) || !is.numeric(maxinc) || length(maxinc) != 1L ||
+      is.na(maxinc) || maxinc <= 1) {
+    stop("Maximum fold-increase (maxinc) must be greater than 1.")
+  }
+  z2_fn <- combination_test_fn(z2)
+  z2_name <- combination_test_name(z2_fn)
+
+  if (is.null(z1)) {
+    if (is.null(hr_obs)) {
+      stop("Provide either interim z1 or observed hazard ratio hr_obs.")
+    }
+    if (!is_survival_design(design, design_info) && is.null(design$hr0) &&
+        is.null(design_params$hr)) {
+      stop("Observed hazard ratio applies to time-to-event designs only.")
+    }
+    z1 <- hr_to_z1(
+      design, hr_obs,
+      ratio = if (!is.null(design_info$ratio)) design_info$ratio
+              else design_params$ratio,
+      hr0 = if (!is.null(design$hr0)) design$hr0 else design_params$hr0,
+      hr1 = if (!is.null(design$delta1) && design$delta1 != 0) exp(design$delta1)
+            else design_params$hr
+    )
+  }
+  if (!is.numeric(z1) || length(z1) == 0L || any(!is.finite(z1))) {
+    stop("Interim z1 must be finite numeric value(s).")
+  }
+
+  # ssrCP() and Power.ssrCP() require finite lower bounds; for one-sided
+  # designs (test.type == 1) with no futility bound, use -10 (matching lower_bounds()).
+  design_work <- design
+  if (is.null(design_work$lower$bound)) {
+    design_work$lower <- list(bound = rep(-10, design_work$k))
+  }
+
+  ssr_res <- gsDesign::ssrCP(
+    z1 = z1, maxinc = maxinc, beta = beta,
+    cpadj = cpadj, x = design_work, z2 = z2_fn
+  )
+
+  stage1_info <- design$n.I[1]
+  planned_total_info <- design$n.I[2]
+  planned_stage2_info <- planned_total_info - stage1_info
+  total_info <- ssr_res$dat$n2
+  stage2_info <- total_info - stage1_info
+  extra_info <- total_info - planned_total_info
+  cp <- ssr_res$dat$CP
+  z2_crit <- ssr_res$dat$z2
+  capped <- total_info >= maxinc * planned_total_info - 1e-6
+
+  lb1 <- if (!is.null(design$lower$bound)) design$lower$bound[1] else -Inf
+  ub1 <- design$upper$bound[1]
+  zone <- vapply(seq_along(z1), function(i) {
+    if (z1[i] >= ub1) {
+      "Efficacy stop at IA1"
+    } else if (z1[i] <= lb1) {
+      "Futility stop at IA1"
+    } else if (cp[i] >= cpadj[1] && cp[i] <= cpadj[2]) {
+      if (capped[i]) "Promising zone (capped at maxinc)"
+      else "Promising zone (re-estimated)"
+    } else if (cp[i] < cpadj[1]) {
+      "Unfavorable zone (keep planned)"
+    } else {
+      "Favorable zone (keep planned)"
+    }
+  }, character(1))
+
+  power_df <- tryCatch(
+    gsDesign::Power.ssrCP(ssr_res, theta = c(0, design$delta)),
+    error = function(e) NULL
+  )
+
+  curve_res <- NULL
+  surv <- NULL
+  if (length(z1) == 1L) {
+    z_lo <- if (is.finite(lb1) && lb1 > -4) min(-0.5, lb1 - 0.25, z1 - 0.25)
+            else min(0, z1 - 0.25)
+    z_hi <- max(ub1 + 0.3, z1 + 0.25)
+    z_grid <- seq(z_lo, z_hi, length.out = 151)
+    curve_res <- tryCatch(
+      gsDesign::ssrCP(z1 = z_grid, maxinc = maxinc, beta = beta,
+                      cpadj = cpadj, x = design_work, z2 = z2_fn),
+      error = function(e) NULL
+    )
+    surv <- ssr_survival_translation(
+      design, total_info, design_info = design_info,
+      design_params = design_params
+    )
+  }
+
+  list(
+    ssr = ssr_res,
+    curve = curve_res,
+    z1 = z1,
+    hr_obs = hr_obs,
+    cp = cp,
+    z2_crit = z2_crit,
+    z2_method = z2_name,
+    cpadj = cpadj,
+    maxinc = maxinc,
+    beta = beta,
+    stage1_info = stage1_info,
+    planned_stage2_info = planned_stage2_info,
+    planned_total_info = planned_total_info,
+    stage2_info = stage2_info,
+    total_info = total_info,
+    extra_info = extra_info,
+    capped = capped,
+    zone = zone,
+    power = power_df,
+    survival = surv
+  )
+}
+
+ssr_summary_text <- function(res, design_info = NULL) {
+  is_surv <- !is.null(res$survival)
+  unit_label <- if (is_surv) "events" else "sample size / information"
+  comb_desc <- combination_test_label(res$z2_method)
+  interim_desc <- if (!is.null(res$hr_obs)) {
+    sprintf("observed HR = %.3f (standardized z1 = %.3f)", res$hr_obs, res$z1)
+  } else {
+    sprintf("interim z1 = %.3f", res$z1)
+  }
+  action_desc <- if (grepl("Promising zone", res$zone[1])) {
+    sprintf(
+      paste0("falls inside the promising zone, increasing total %s from %.1f ",
+             "to %.1f (stage-2 %s from %.1f to %.1f%s)"),
+      unit_label, res$planned_total_info, res$total_info,
+      unit_label, res$planned_stage2_info, res$stage2_info,
+      if (isTRUE(res$capped[1])) ", capped at maxinc" else ""
+    )
+  } else if (grepl("stop at IA1", res$zone[1])) {
+    sprintf("crosses the Stage-1 stopping boundary (%s), ending the trial at %.1f %s",
+            res$zone[1], res$total_info, unit_label)
+  } else {
+    sprintf("falls outside the promising zone (%s), retaining the planned total %s of %.1f",
+            res$zone[1], unit_label, res$planned_total_info)
+  }
+  surv_desc <- if (is_surv && res$extra_info[1] > 1e-6) {
+    s <- res$survival
+    paste0(
+      sprintf(" Translating the %.1f extra events into trial logistics requires %.1f total patients (+%.1f) if study duration stays at %.1f %s",
+              s$extra_events, s$n_fixed_dur, s$extra_patients_fixed_dur,
+              s$T_planned, s$time_units),
+      if (!is.na(s$T_extended)) {
+        sprintf(", or %.1f %s (+%.1f) and %.1f total patients (+%.1f) if enrollment rate is held fixed and accrual/follow-up are extended.",
+                s$T_extended, s$time_units, s$extra_duration,
+                s$n_extended, s$extra_patients_extended)
+      } else "."
+    )
+  } else ""
+  pwr_desc <- if (!is.null(res$power) && nrow(res$power) >= 2L) {
+    sprintf(" Unconditional power under the design alternative is %.4f (Type I error under H0 = %.4f).",
+            res$power$Power[2], res$power$Power[1])
+  } else ""
+
+  paste0(
+    sprintf(
+      paste0("This unblinded sample size re-estimation applies a promising-zone rule ",
+             "(conditional power in [%.2f, %.2f], target conditional power %.2f, ",
+             "maximum fold-increase %.2fx) combined with the %s. ",
+             "Using the %s preserves the overall Type I error rate across Stage 1 and Stage 2, ",
+             "whereas naively re-powering on the observed interim effect with a conventional ",
+             "unweighted test would inflate Type I error. At %s (conditional power = %.3f, ",
+             "stage-2 critical Z = %.3f), the interim result %s.%s%s"),
+      res$cpadj[1], res$cpadj[2], 1 - res$beta, res$maxinc, comb_desc,
+      comb_desc, interim_desc, res$cp[1], res$z2_crit[1], action_desc,
+      surv_desc, pwr_desc
+    )
+  )
+}
+
+ssr_summary_table <- function(res, design_info = NULL) {
+  is_surv <- !is.null(res$survival)
+  unit_lbl <- if (is_surv) "Events" else "Information / N"
+  metrics <- c(
+    paste("Stage 1", unit_lbl),
+    paste("Stage 2", unit_lbl),
+    paste("Total", unit_lbl),
+    paste("Extra", unit_lbl, "vs. planned"),
+    "Interim z1",
+    "Interim conditional power (CP)",
+    "Stage 2 critical Z (z2)",
+    "Decision / zone"
+  )
+  planned <- c(
+    round(res$stage1_info, 1),
+    round(res$planned_stage2_info, 1),
+    round(res$planned_total_info, 1),
+    0,
+    NA_character_,
+    NA_character_,
+    NA_character_,
+    "Planned 2-stage design"
+  )
+  adapted <- c(
+    round(res$stage1_info, 1),
+    round(res$stage2_info[1], 1),
+    round(res$total_info[1], 1),
+    round(res$extra_info[1], 1),
+    round(res$z1[1], 3),
+    round(res$cp[1], 4),
+    round(res$z2_crit[1], 3),
+    res$zone[1]
+  )
+  if (is_surv) {
+    s <- res$survival
+    metrics <- c(
+      metrics,
+      "Patients N (fixed study duration)",
+      "Extra patients (fixed study duration)",
+      paste0("Study duration (", s$time_units, ", fixed enroll rate)"),
+      "Patients N (extended duration)"
+    )
+    planned <- c(
+      planned,
+      round(s$n_planned, 1),
+      0,
+      if (!is.na(s$T_planned)) round(s$T_planned, 1) else NA_character_,
+      round(s$n_planned, 1)
+    )
+    adapted <- c(
+      adapted,
+      if (!is.na(s$n_fixed_dur)) round(s$n_fixed_dur, 1) else NA_character_,
+      if (!is.na(s$extra_patients_fixed_dur)) round(s$extra_patients_fixed_dur, 1) else NA_character_,
+      if (!is.na(s$T_extended)) round(s$T_extended, 1) else NA_character_,
+      if (!is.na(s$n_extended)) round(s$n_extended, 1) else NA_character_
+    )
+  }
+  data.frame(Metric = metrics, Planned = planned, Re_estimated = adapted,
+             stringsAsFactors = FALSE)
+}
+
+ssr_power_table <- function(res) {
+  if (is.null(res$power)) {
+    return(data.frame(Message = "Unconditional power unavailable for this configuration.",
+                      stringsAsFactors = FALSE))
+  }
+  df <- res$power
+  df$Scenario <- if (nrow(df) == 2L) c("Null (H0)", "Alternative (H1)")
+                 else paste0("Scenario ", seq_len(nrow(df)))
+  data.frame(
+    Scenario = df$Scenario,
+    Theta = round(df$theta, 4),
+    Delta = round(df$delta, 4),
+    Unconditional_Power = round(df$Power, 4),
+    Expected_Info = round(df$en, 1),
+    stringsAsFactors = FALSE
+  )
+}
+
+# ---------------------------------------------------------------------------
 # Design outputs
 # ---------------------------------------------------------------------------
 # Tabular summary (gsBoundSummary) as a data frame. gsBoundSummary already
@@ -646,6 +1123,82 @@ update_code <- function(d, fracs, spend_all_final) {
                   collapse = ", ")),
     "summary(y)\n",
     "gsBoundSummary(y)\n"
+  )
+}
+
+# Re-runnable R code for sample size re-estimation via gsDesign::ssrCP().
+ssr_code <- function(design, z1 = NULL, cpadj = c(0.5, 1 - beta),
+                     maxinc = 2, beta = design$beta, z2 = z2NC,
+                     hr_obs = NULL, ratio = NULL, hr0 = NULL, hr1 = NULL,
+                     include_design = TRUE) {
+  if (is.null(design) || !inherits(design, "gsDesign")) {
+    stop("design must be a gsDesign object.")
+  }
+  if (design$k != 2L) {
+    stop("ssr_code requires a 2-stage design (k = 2).")
+  }
+  z2_name <- combination_test_name(combination_test_fn(z2))
+  fmt_par <- function(par) {
+    if (is.null(par)) "NULL" else sprintf("c(%s)", paste(par, collapse = ", "))
+  }
+
+  design_block <- if (isTRUE(include_design)) {
+    paste0(
+      "# Underlying 2-stage group sequential design\n",
+      sprintf("x <- gsDesign(k = %d, test.type = %d, alpha = %s, beta = %s,\n",
+              design$k, design$test.type, design$alpha, design$beta),
+      sprintf("  timing = c(%s), sfu = %s, sfupar = %s,\n",
+              paste(design$timing, collapse = ", "),
+              sf_fn_name(design$upper$sf), fmt_par(design$upper$param)),
+      sprintf("  sfl = %s, sflpar = %s,\n",
+              sf_fn_name(design$lower$sf), fmt_par(design$lower$param)),
+      sprintf("  n.fix = %s, delta = %s, delta0 = %s, delta1 = %s)\n",
+              format(design$n.fix, digits = 15),
+              format(design$delta, digits = 15),
+              format(design$delta0, digits = 15),
+              format(design$delta1, digits = 15)),
+      "\n"
+    )
+  } else ""
+
+  z1_line <- if (!is.null(hr_obs)) {
+    r <- if (!is.null(ratio)) ratio else if (!is.null(design$ratio)) design$ratio else 1
+    h0 <- if (!is.null(hr0)) hr0 else if (!is.null(design$hr0)) design$hr0 else 1
+    h1 <- if (!is.null(hr1)) hr1
+          else if (!is.null(design$delta1) && design$delta1 != 0) exp(design$delta1)
+          else 0.7
+    sprintf("z1 <- hrn2z(hr = %s, n = x$n.I[1], ratio = %s, hr0 = %s, hr1 = %s)\n",
+            hr_obs, r, h0, h1)
+  } else {
+    sprintf("z1 <- %s\n", if (is.null(z1)) 1.5 else z1)
+  }
+
+  lb1 <- if (!is.null(design$lower$bound)) design$lower$bound[1] else -Inf
+  z_lo <- if (is.finite(lb1) && lb1 > -4) min(-0.5, lb1 - 0.25) else 0
+  z_hi <- design$upper$bound[1] + 0.3
+
+  paste0(
+    "library(gsDesign)\n\n",
+    "# Unblinded sample size re-estimation (SSR) via promising-zone conditional power\n",
+    "# Combination test preserves Type I error across Stage 1 and Stage 2.\n\n",
+    design_block,
+    "x_ssr <- x\n",
+    "if (is.null(x_ssr$lower$bound)) x_ssr$lower <- list(bound = rep(-10, x_ssr$k))\n\n",
+    z1_line,
+    "ssr <- ssrCP(\n",
+    sprintf("  z1 = z1, x = x_ssr,\n"),
+    sprintf("  cpadj = c(%s, %s), maxinc = %s, beta = %s, z2 = %s\n",
+            cpadj[1], cpadj[2], maxinc, beta, z2_name),
+    ")\n",
+    "ssr$dat\n",
+    "Power.ssrCP(ssr, theta = c(0, x$delta))\n\n",
+    "if (interactive() || isTRUE(getOption(\"knitr.in.progress\"))) {\n",
+    sprintf("  ssr_curve <- ssrCP(z1 = seq(%s, %s, length.out = 151), x = x_ssr,\n",
+            round(z_lo, 2), round(z_hi, 2)),
+    sprintf("    cpadj = c(%s, %s), maxinc = %s, beta = %s, z2 = %s)\n",
+            cpadj[1], cpadj[2], maxinc, beta, z2_name),
+    "  plot(ssr_curve)\n",
+    "}\n"
   )
 }
 
@@ -1043,6 +1596,78 @@ ui <- navbarPage(
     )
   ),
 
+  # ========================== SAMPLE SIZE RE-ESTIMATION ====================
+  tabPanel(
+    "Sample Size Re-estimation",
+    sidebarLayout(
+      sidebarPanel(
+        width = 4,
+        h4("SSR Parameters"),
+        helpText("Uses the 2-stage design from the Create Design tab. Sample
+                 size is adapted inside the promising zone using a combination
+                 test to preserve Type I error."),
+        selectInput("ssr_input_mode", "Interim statistic input",
+                    choices = c("Interim Z-value (z1)" = "z1",
+                                "Observed hazard ratio (HR)" = "hr"),
+                    selected = "z1"),
+        conditionalPanel(
+          "input.ssr_input_mode == 'z1'",
+          numericInput("ssr_z1", "Interim standardized Z-value (z1)",
+                       value = 1.5, step = 0.05)
+        ),
+        conditionalPanel(
+          "input.ssr_input_mode == 'hr'",
+          numericInput("ssr_hr_obs", "Observed interim hazard ratio (HR)",
+                       value = 0.80, min = 0.01, max = 5, step = 0.01),
+          helpText("Available for time-to-event designs; converted to z1 using
+                   planned Stage-1 events.")
+        ),
+        numericInput("ssr_cpadj_low", "Promising zone lower bound (CP min)",
+                     value = 0.5, min = 0.01, max = 0.98, step = 0.05),
+        numericInput("ssr_cpadj_high", "Promising zone upper bound (CP max)",
+                     value = 0.9, min = 0.02, max = 0.99, step = 0.05),
+        numericInput("ssr_maxinc", "Maximum fold-increase (maxinc)",
+                     value = 2, min = 1.05, max = 10, step = 0.1),
+        numericInput("ssr_target_cp", "Target conditional power (1 - beta)",
+                     value = 0.9, min = 0.5, max = 0.99, step = 0.05),
+        selectInput("ssr_z2", "Combination test",
+                    choices = COMBINATION_TESTS, selected = "z2NC")
+      ),
+      mainPanel(
+        width = 8,
+        h4("Sample Size Re-estimation Output"),
+        uiOutput("ssr_guard_msg"),
+        tabsetPanel(
+          id = "ssr_output_tabs", type = "tabs",
+          tabPanel(
+            "Summary & Tables",
+            br(),
+            verbatimTextOutput("ssr_summary"),
+            h5("Re-estimated Stage-2 and Total Information / Events"),
+            DT::dataTableOutput("ssr_table"),
+            br(),
+            h5("Unconditional Operating Characteristics (Power.ssrCP)"),
+            DT::dataTableOutput("ssr_power_table")
+          ),
+          tabPanel(
+            "Plot",
+            br(),
+            plotOutput("ssr_plot", height = "520px")
+          ),
+          tabPanel(
+            "Report",
+            br(),
+            p("Re-runnable R code reproducing the SSR calculation with
+              gsDesign::ssrCP()."),
+            verbatimTextOutput("ssr_code"),
+            br(),
+            downloadButton("ssr_download_rmd", "Download R Markdown (.Rmd)")
+          )
+        )
+      )
+    )
+  ),
+
   # ============================ SAVE / RESTORE =============================
   tabPanel(
     "Save / Restore",
@@ -1102,6 +1727,11 @@ ui <- navbarPage(
           tags$li(strong("Update bounds: "), "update bounds at the time
                   of analysis, with a flexible number of total analyses
                   and alpha-spending strategies for the final analysis."),
+          tags$li(strong("Sample size re-estimation: "), "unblinded promising-zone
+                  sample size re-estimation for 2-stage designs via
+                  gsDesign::ssrCP(), with combination tests (z2NC, z2Z,
+                  z2Fisher), unconditional power via Power.ssrCP(), and
+                  patient/duration translation for time-to-event trials."),
           tags$li(strong("Save and restore design: "), "save and restore
                   all parameters when creating a design or updating
                   bounds.")
@@ -1150,7 +1780,10 @@ INPUT_TYPES <- list(
   enroll_rate = "numeric", enroll_duration = "numeric", rampup = "numeric",
   p1 = "numeric", p2 = "numeric", bin_scale = "select", delta0 = "numeric",
   effect = "numeric", sd_c = "numeric", sd_e = "numeric",
-  n_fixed = "numeric", delta_std = "numeric"
+  n_fixed = "numeric", delta_std = "numeric",
+  ssr_input_mode = "select", ssr_z1 = "numeric", ssr_hr_obs = "numeric",
+  ssr_cpadj_low = "numeric", ssr_cpadj_high = "numeric",
+  ssr_maxinc = "numeric", ssr_target_cp = "numeric", ssr_z2 = "select"
 )
 
 collect_params <- function(input) {
@@ -1158,6 +1791,12 @@ collect_params <- function(input) {
   names(p) <- names(INPUT_TYPES)
   p
 }
+
+DESIGN_INPUT_NAMES <- setdiff(
+  names(INPUT_TYPES),
+  c("ssr_input_mode", "ssr_z1", "ssr_hr_obs", "ssr_cpadj_low",
+    "ssr_cpadj_high", "ssr_maxinc", "ssr_target_cp", "ssr_z2")
+)
 
 # Information fractions for the updated design: observed fractions for the
 # completed analyses, then (if the total number of analyses exceeds the
@@ -1206,8 +1845,14 @@ server <- function(input, output, session) {
   # --- current design -----------------------------------------------------
   params <- reactive(collect_params(input))
 
+  design_params <- reactive({
+    p <- lapply(DESIGN_INPUT_NAMES, function(id) input[[id]])
+    names(p) <- DESIGN_INPUT_NAMES
+    p
+  })
+
   built <- reactive({
-    p <- params()
+    p <- design_params()
     req(p$alpha, p$power, p$endpoint)
     build_design(p)
   })
@@ -1360,25 +2005,40 @@ server <- function(input, output, session) {
 
   # --- report -------------------------------------------------------------
   code_text <- reactive({
-    p <- params()
+    p <- design_params()
     req(p$endpoint)
     design_code(p)
   })
 
   output$design_code <- renderText(code_text())
 
+  full_report_rmd <- reactive({
+    d <- design_obj()
+    ssr_section <- ""
+    if (!is.null(d) && d$k == 2L) {
+      ev <- ssr_eval()
+      if (is.null(ev$error) && !is.null(ev$res)) {
+        ssr_section <- paste0(
+          "\n## Sample Size Re-estimation (SSR)\n\n",
+          "```{r}\n", ssr_code_text(), "```\n"
+        )
+      }
+    }
+    paste0(
+      "---\ntitle: \"Group Sequential Design Report\"\n",
+      "output: html_document\n---\n\n",
+      "```{r setup, include=FALSE}\n",
+      "knitr::opts_chunk$set(echo = TRUE)\n```\n\n",
+      "## Design\n\n",
+      "```{r}\n", code_text(), "```\n",
+      ssr_section
+    )
+  })
+
   output$download_rmd <- downloadHandler(
     filename = function() "gsdesign_report.Rmd",
     content = function(file) {
-      rmd <- paste0(
-        "---\ntitle: \"Group Sequential Design Report\"\n",
-        "output: html_document\n---\n\n",
-        "```{r setup, include=FALSE}\n",
-        "knitr::opts_chunk$set(echo = TRUE)\n```\n\n",
-        "## Design\n\n",
-        "```{r}\n", code_text(), "```\n"
-      )
-      writeLines(rmd, file)
+      writeLines(full_report_rmd(), file)
     }
   )
 
@@ -1389,16 +2049,8 @@ server <- function(input, output, session) {
         stop("The rmarkdown package is not installed on the server; ",
              "download the .Rmd file instead.")
       }
-      rmd <- paste0(
-        "---\ntitle: \"Group Sequential Design Report\"\n",
-        "output: html_document\n---\n\n",
-        "```{r setup, include=FALSE}\n",
-        "knitr::opts_chunk$set(echo = TRUE)\n```\n\n",
-        "## Design\n\n",
-        "```{r}\n", code_text(), "```\n"
-      )
       tmp <- tempfile(fileext = ".Rmd")
-      writeLines(rmd, tmp)
+      writeLines(full_report_rmd(), tmp)
       out <- rmarkdown::render(tmp, quiet = TRUE)
       file.copy(out, file, overwrite = TRUE)
     }
@@ -1506,6 +2158,157 @@ server <- function(input, output, session) {
         "## Bound update\n\n",
         "```{r}\n",
         isolate(ub_code_text()),
+        "```\n"
+      )
+      writeLines(rmd, file)
+    }
+  )
+
+  # --- sample size re-estimation (SSR) ------------------------------------
+  ssr_eval <- reactive({
+    d <- design_obj()
+    info <- design_info()
+    p <- params()
+    if (is.null(d)) {
+      return(list(res = NULL, error = "No valid base design on the Create Design tab."))
+    }
+    if (d$k != 2L) {
+      return(list(
+        res = NULL,
+        error = sprintf(
+          paste0("This SSR implementation covers 2-stage designs only ",
+                 "(ssrCP requires k = 2). The current design has k = %d stages; ",
+                 "set Number of interim analyses to 1 on the Create Design tab."),
+          d$k
+        )
+      ))
+    }
+    mode <- if (!is.null(input$ssr_input_mode)) input$ssr_input_mode else "z1"
+    z1_val <- if (identical(mode, "z1")) input$ssr_z1 else NULL
+    hr_val <- if (identical(mode, "hr")) input$ssr_hr_obs else NULL
+    cpadj <- c(input$ssr_cpadj_low, input$ssr_cpadj_high)
+    beta_target <- 1 - input$ssr_target_cp
+
+    tryCatch({
+      res <- ssr_reestimate(
+        design = d,
+        z1 = z1_val,
+        cpadj = cpadj,
+        maxinc = input$ssr_maxinc,
+        beta = beta_target,
+        z2 = input$ssr_z2,
+        hr_obs = hr_val,
+        design_info = info,
+        design_params = p
+      )
+      list(res = res, error = NULL)
+    }, error = function(e) {
+      list(res = NULL, error = conditionMessage(e))
+    })
+  })
+
+  ssr_result <- reactive({
+    ev <- ssr_eval()
+    if (!is.null(ev$error)) NULL else ev$res
+  })
+
+  output$ssr_guard_msg <- renderUI({
+    ev <- ssr_eval()
+    if (is.null(ev$error)) return(NULL)
+    div(class = "alert alert-warning", ev$error)
+  })
+
+  output$ssr_summary <- renderText({
+    ev <- ssr_eval()
+    if (!is.null(ev$error)) return(ev$error)
+    ssr_summary_text(ev$res, design_info())
+  })
+
+  ssr_table_df <- reactive({
+    res <- ssr_result()
+    req(res)
+    ssr_summary_table(res, design_info())
+  })
+
+  output$ssr_table <- DT::renderDataTable({
+    DT::datatable(ssr_table_df(), rownames = FALSE,
+                  options = list(pageLength = 25, dom = "t",
+                                 scrollX = TRUE))
+  })
+
+  ssr_power_df <- reactive({
+    res <- ssr_result()
+    req(res)
+    ssr_power_table(res)
+  })
+
+  output$ssr_power_table <- DT::renderDataTable({
+    DT::datatable(ssr_power_df(), rownames = FALSE,
+                  options = list(pageLength = 10, dom = "t",
+                                 scrollX = TRUE))
+  })
+
+  output$ssr_plot <- renderPlot({
+    ev <- ssr_eval()
+    if (!is.null(ev$error) || is.null(ev$res) || is.null(ev$res$curve)) {
+      plot.new()
+      title(if (!is.null(ev$error)) ev$error
+            else "SSR plot requires a valid 2-stage design.")
+      return(invisible())
+    }
+    res <- ev$res
+    ylab <- if (!is.null(res$survival)) "Adapted total events"
+            else "Adapted total sample size / information"
+    plot(res$curve, ylab = ylab, lwd = 2)
+    abline(h = res$planned_total_info, lty = 3, col = "grey45")
+    abline(h = res$maxinc * res$planned_total_info, lty = 2, col = "steelblue")
+    abline(v = res$z1[1], lty = 2, col = "firebrick")
+    points(res$z1[1], res$total_info[1], pch = 19, col = "firebrick", cex = 1.3)
+    legend("topleft",
+           legend = c("Adapted total", "Planned total",
+                      sprintf("Max cap (%.2fx)", res$maxinc),
+                      sprintf("Observed z1 = %.2f", res$z1[1])),
+           lty = c(1, 3, 2, 2), pch = c(NA, NA, NA, 19),
+           col = c("black", "grey45", "steelblue", "firebrick"),
+           bty = "n", cex = 0.9)
+  })
+
+  ssr_code_text <- reactive({
+    ev <- ssr_eval()
+    d <- design_obj()
+    info <- design_info()
+    if (!is.null(ev$error) || is.null(d) || d$k != 2L) {
+      return(paste0("# ", if (!is.null(ev$error)) ev$error
+                          else "SSR requires a 2-stage design (k = 2)."))
+    }
+    mode <- if (!is.null(input$ssr_input_mode)) input$ssr_input_mode else "z1"
+    ssr_code(
+      design = d,
+      z1 = if (identical(mode, "z1")) input$ssr_z1 else NULL,
+      cpadj = c(input$ssr_cpadj_low, input$ssr_cpadj_high),
+      maxinc = input$ssr_maxinc,
+      beta = 1 - input$ssr_target_cp,
+      z2 = input$ssr_z2,
+      hr_obs = if (identical(mode, "hr")) input$ssr_hr_obs else NULL,
+      ratio = info$ratio,
+      hr0 = if (!is.null(d$hr0)) d$hr0 else input$hr0,
+      hr1 = if (!is.null(d$delta1) && d$delta1 != 0) exp(d$delta1) else input$hr
+    )
+  })
+
+  output$ssr_code <- renderText(ssr_code_text())
+
+  output$ssr_download_rmd <- downloadHandler(
+    filename = function() "gsdesign_ssr_report.Rmd",
+    content = function(file) {
+      rmd <- paste0(
+        "---\ntitle: \"Sample Size Re-estimation Report\"\n",
+        "output: html_document\n---\n\n",
+        "```{r setup, include=FALSE}\n",
+        "knitr::opts_chunk$set(echo = TRUE)\n```\n\n",
+        "## Sample Size Re-estimation (SSR)\n\n",
+        "```{r}\n",
+        isolate(ssr_code_text()),
         "```\n"
       )
       writeLines(rmd, file)

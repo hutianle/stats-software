@@ -32,7 +32,10 @@ defaults <- list(
   use_current_design = TRUE,
   ub_n_analyses = 3L, ub_done = 1L, ub_info_frac = "0.5",
   ub_final_frac = 1, ub_final_strategy = "spending",
-  plot_type = "bounds_z"
+  plot_type = "bounds_z",
+  ssr_input_mode = "z1", ssr_z1 = 1.5, ssr_hr_obs = 0.80,
+  ssr_cpadj_low = 0.5, ssr_cpadj_high = 0.9,
+  ssr_maxinc = 2, ssr_target_cp = 0.9, ssr_z2 = "z2NC"
 )
 
 testServer(server, {
@@ -129,6 +132,53 @@ testServer(server, {
   ok("restored parameters reproduce the TTE design",
      !is.null(d_restored) && inherits(d_restored, "gsSurv") &&
      abs(design_power(d_restored) - 0.9) < 0.01)
+
+  cat("\n=== 6. Sample size re-estimation (SSR) ===\n")
+  r_ssr <- ssr_result()
+  ok("SSR result computes for default 2-stage TTE design",
+     !is.null(r_ssr) && is.finite(r_ssr$total_info))
+  ok("SSR increases total and stage-2 events in promising zone (z1=1.5)",
+     !is.null(r_ssr) &&
+     r_ssr$total_info > r_ssr$planned_total_info &&
+     r_ssr$stage2_info > r_ssr$planned_stage2_info &&
+     r_ssr$total_info <= 2 * r_ssr$planned_total_info + 1e-6)
+  ok("SSR survival translation increases patients and duration",
+     !is.null(r_ssr$survival) &&
+     r_ssr$survival$n_fixed_dur > r_ssr$survival$n_planned &&
+     r_ssr$survival$T_extended > r_ssr$survival$T_planned)
+  ssr_txt <- output$ssr_summary
+  ok("SSR summary explains promising zone and combination test",
+     is.character(ssr_txt) && grepl("promising-zone", ssr_txt) &&
+     grepl("Type I error", ssr_txt))
+  ssr_tb <- tryCatch(ssr_table_df(), error = function(e) e)
+  ok("SSR summary table renders",
+     !inherits(ssr_tb, "error") && is.data.frame(ssr_tb) && nrow(ssr_tb) >= 8)
+  ssr_pw <- tryCatch(ssr_power_df(), error = function(e) e)
+  ok("SSR Power.ssrCP table renders",
+     !inherits(ssr_pw, "error") && is.data.frame(ssr_pw) && nrow(ssr_pw) == 2)
+  ssr_pl <- tryCatch(output$ssr_plot, error = function(e) e)
+  ok("SSR plot renders", !inherits(ssr_pl, "error") && !is.null(ssr_pl))
+  ssr_cd <- output$ssr_code
+  ok("SSR report code contains ssrCP",
+     is.character(ssr_cd) && grepl("ssrCP", ssr_cd))
+  rmd_txt <- full_report_rmd()
+  ok("Full R Markdown report includes SSR code",
+     is.character(rmd_txt) && grepl("ssrCP", rmd_txt) &&
+     grepl("gsSurv", rmd_txt))
+
+  session$setInputs(ssr_input_mode = "hr", ssr_hr_obs = 0.80)
+  r_hr <- ssr_result()
+  ok("SSR accepts observed HR input for TTE design",
+     !is.null(r_hr) && r_hr$total_info > r_hr$planned_total_info)
+
+  session$setInputs(ssr_input_mode = "z1", ssr_z1 = 1.5, ssr_z2 = "z2Z")
+  ok("SSR z2Z combination test computes", !is.null(ssr_result()))
+  session$setInputs(ssr_z2 = "z2Fisher")
+  ok("SSR z2Fisher combination test computes", !is.null(ssr_result()))
+
+  session$setInputs(n_interim = 2L)
+  ok("SSR returns NULL and shows k = 2 message when k = 3",
+     is.null(ssr_result()) && grepl("k = 2", output$ssr_summary))
 })
 
 cat("\nDone.\n")
