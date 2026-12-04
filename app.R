@@ -1388,25 +1388,6 @@ ui <- navbarPage(
             verbatimTextOutput("spending_summary")
           ),
 
-          # ---- Hazard Ratios (TTE) ----
-          tabPanel(
-            "Hazard Ratios",
-            br(),
-            conditionalPanel(
-              "input.endpoint == 'Time-to-event'",
-              numericInput("hr2", "Hazard ratio (H1)", value = 0.7,
-                           min = 0.01, max = 5, step = 0.01),
-              numericInput("hr02", "Hazard ratio (H0)", value = 1,
-                           min = 0.01, max = 5, step = 0.01),
-              helpText("These mirror the hazard ratios on the Sample Size
-                       tab.")
-            ),
-            conditionalPanel(
-              "input.endpoint != 'Time-to-event'",
-              helpText("Hazard ratios apply to time-to-event designs only.")
-            )
-          ),
-
           # ---- Failure Rates (TTE) ----
           tabPanel(
             "Failure Rates",
@@ -1440,8 +1421,6 @@ ui <- navbarPage(
                 numericInput("control_surv_time", "Time", value = 12,
                              min = 0.1, step = 0.5)
               ),
-              numericInput("eta2", "Censoring (dropout) rate", value = 0,
-                           min = 0, max = 1, step = 0.01),
               helpText("Failure rates are assumed exponential. The control
                        hazard is derived from the specification above.")
             ),
@@ -1815,32 +1794,6 @@ update_fracs <- function(obs, m, k_new, final_frac = 1) {
 # Server
 # ---------------------------------------------------------------------------
 server <- function(input, output, session) {
-
-  # --- keep mirrored hazard-ratio / dropout inputs in sync ---------------
-  observeEvent(input$hr, {
-    if (!is.null(input$hr2) && !isTRUE(all.equal(input$hr2, input$hr)))
-      updateNumericInput(session, "hr2", value = input$hr)
-  })
-  observeEvent(input$hr2, {
-    if (!is.null(input$hr) && !isTRUE(all.equal(input$hr, input$hr2)))
-      updateNumericInput(session, "hr", value = input$hr2)
-  })
-  observeEvent(input$hr0, {
-    if (!is.null(input$hr02) && !isTRUE(all.equal(input$hr02, input$hr0)))
-      updateNumericInput(session, "hr02", value = input$hr0)
-  })
-  observeEvent(input$hr02, {
-    if (!is.null(input$hr0) && !isTRUE(all.equal(input$hr0, input$hr02)))
-      updateNumericInput(session, "hr0", value = input$hr02)
-  })
-  observeEvent(input$eta, {
-    if (!is.null(input$eta2) && !isTRUE(all.equal(input$eta2, input$eta)))
-      updateNumericInput(session, "eta2", value = input$eta)
-  })
-  observeEvent(input$eta2, {
-    if (!is.null(input$eta) && !isTRUE(all.equal(input$eta, input$eta2)))
-      updateNumericInput(session, "eta", value = input$eta2)
-  })
 
   # --- current design -----------------------------------------------------
   params <- reactive(collect_params(input))
@@ -2365,10 +2318,6 @@ server <- function(input, output, session) {
         }
       }, error = function(e) NULL)
     }
-    # Keep the mirrored hazard-ratio / dropout inputs in sync as well.
-    if (!is.null(obj$params$hr)) updateNumericInput(session, "hr2", value = obj$params$hr)
-    if (!is.null(obj$params$hr0)) updateNumericInput(session, "hr02", value = obj$params$hr0)
-    if (!is.null(obj$params$eta)) updateNumericInput(session, "eta2", value = obj$params$eta)
     restore_msg(paste0("Restored design from ", input$restore_file$name,
                        " (endpoint: ", obj$params$endpoint, ")."))
   })

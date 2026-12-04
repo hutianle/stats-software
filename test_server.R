@@ -20,7 +20,6 @@ defaults <- list(
   sfl_name = "None", sfl_gamma = -4, sfl_rho = 1, sfl_nu = 0.5,
   sfl_points_a = "0.4",
   adjust_var = "Sample size", hr = 0.7, hr0 = 1, eta = 0,
-  hr2 = 0.7, hr02 = 1, eta2 = 0,
   control_spec = "median", control_median = 12,
   control_fail_rate = 0.2, control_fail_time = 12,
   control_surv_rate = 0.5, control_surv_time = 12,
@@ -40,6 +39,14 @@ defaults <- list(
 
 testServer(server, {
   do.call(session$setInputs, defaults)
+
+  # No mirrored hazard-ratio / dropout inputs: hr/hr0/eta are the
+  # single source of truth (Hazard Ratios tab and eta2 mirror removed).
+  ok("no mirrored hr2 input", is.null(input$hr2))
+  ok("no mirrored hr02 input", is.null(input$hr02))
+  ok("no mirrored eta2 input", is.null(input$eta2))
+  ok("single hr/hr0/eta inputs hold defaults",
+     isTRUE(input$hr == 0.7) && isTRUE(input$hr0 == 1) && isTRUE(input$eta == 0))
 
   cat("=== 1. Default design (TTE, LDOF) ===\n")
   d <- design_obj()

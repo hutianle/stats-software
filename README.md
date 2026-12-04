@@ -22,7 +22,7 @@ https://keaven.github.io/gsDesign/.
 
 - **Create Design**
   - Design parameters in tabs: Sample Size, Timing, Boundaries,
-    Hazard Ratios, Failure Rates, Enrollment.
+    Failure Rates, Enrollment.
   - Endpoints: time-to-event (`gsSurv` / `gsSurvCalendar`), binomial
     (`nBinomial` + `gsDesign`), normal (`nNormal` + `gsDesign`), and
     fixed-design N.
