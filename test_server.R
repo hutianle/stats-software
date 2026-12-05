@@ -217,6 +217,32 @@ testServer(server, {
   ok("reference scenario bounds_p plot renders",
      !inherits(pl_p, "error") && !is.null(pl_p))
 
+  session$setInputs(testing = "two-sided asymmetric, non-binding [H0 spending]")
+  d_ref6 <- design_obj()
+  ok("reference scenario H0 non-binding builds in server with test.type 6",
+     !is.null(d_ref6) && identical(d_ref6$test.type, 6L))
+  ok("reference scenario H0 non-binding bounds match in server",
+     !is.null(d_ref6) &&
+     all(abs(d_ref6$upper$bound - c(3.7103, 2.5114, 1.9930)) < 0.001) &&
+     all(abs(d_ref6$lower$bound - c(1.9688, 1.7046, 1.9930)) < 0.01))
+  ok("H0 non-binding report code and summary reflect test.type 6",
+     grepl("test\\.type = 6", output$design_code) &&
+     grepl("Test type: 6", output$design_text) &&
+     grepl("H0 lower-bound spent", output$spending_summary))
+
+  session$setInputs(testing = "two-sided asymmetric, binding [H0 spending]")
+  d_ref5 <- design_obj()
+  ok("reference scenario H0 binding builds in server with test.type 5",
+     !is.null(d_ref5) && identical(d_ref5$test.type, 5L))
+  ok("reference scenario H0 binding bounds match in server",
+     !is.null(d_ref5) &&
+     all(abs(d_ref5$upper$bound - c(3.7103, 2.3157, 0.8742)) < 0.01) &&
+     all(abs(d_ref5$lower$bound - c(1.7138, 1.0866, 0.8742)) < 0.02))
+  ok("H0 binding report code and summary reflect test.type 5",
+     grepl("test\\.type = 5", output$design_code) &&
+     grepl("Test type: 5", output$design_text) &&
+     grepl("H0 lower-bound spent", output$spending_summary))
+
   session$setInputs(rampup = 12)
   ok("rampup >= enroll_duration returns NULL without crashing",
      is.null(design_obj()))

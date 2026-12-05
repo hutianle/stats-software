@@ -177,15 +177,34 @@ control_hazard <- function(spec, median, fail_rate, fail_time,
 # Map UI testing selection to gsDesign's integer test.type.
 # 1 = one-sided; 2 = two-sided symmetric;
 # 3 = two-sided asymmetric, beta-spending, binding futility;
-# 4 = two-sided asymmetric, beta-spending, non-binding futility.
+# 4 = two-sided asymmetric, beta-spending, non-binding futility;
+# 5 = two-sided asymmetric, H0 lower-bound spending, binding futility;
+# 6 = two-sided asymmetric, H0 lower-bound spending, non-binding futility.
 testing_to_test_type <- function(testing) {
   switch(testing,
     "one-sided" = 1L,
     "two-sided symmetric" = 2L,
     "two-sided asymmetric, non-binding" = 4L,
     "two-sided asymmetric, binding" = 3L,
+    "two-sided asymmetric, non-binding [H0 spending]" = 6L,
+    "two-sided asymmetric, binding [H0 spending]" = 5L,
     1L
   )
+}
+
+# Labels for lower-bound spending (beta under H1 for test.type 3/4,
+# H0 lower-bound spending for test.type 5/6, lower alpha for test.type 2).
+lower_spend_labels <- function(test.type) {
+  if (test.type %in% c(5L, 6L)) {
+    list(each = "H0 lower-bound spent at each analysis: ",
+         cum = "Cumulative H0 lower-bound spent: ")
+  } else if (test.type == 2L) {
+    list(each = "Lower alpha spent at each analysis: ",
+         cum = "Cumulative lower alpha spent: ")
+  } else {
+    list(each = "Beta spent at each analysis: ",
+         cum = "Cumulative beta spent: ")
+  }
 }
 
 # Piecewise enrollment (ramp-up) where rampup is part of total `duration`.
@@ -257,7 +276,7 @@ build_design <- function(p) {
   test.type <- testing_to_test_type(p$testing)
   # For a two-sided symmetric design the lower bound mirrors the upper bound.
   if (test.type == 2L) sfl <- sfu
-  if (test.type %in% c(3L, 4L) && is.null(sfl$fn)) {
+  if (test.type %in% c(3L, 4L, 5L, 6L) && is.null(sfl$fn)) {
     return(list(design = NULL, info = NULL,
                 error = "Please select a lower spending function for asymmetric two-sided testing."))
   }
@@ -1120,7 +1139,7 @@ design_text <- function(d, info) {
     paste0("Cumulative alpha spent: ",
            paste(round(cumsum(d$upper$spend), 4), collapse = ", ")),
     if (!is.null(d$lower$spend) && any(d$lower$spend > 0))
-      paste0("Cumulative beta spent: ",
+      paste0(lower_spend_labels(d$test.type)$cum,
              paste(round(cumsum(d$lower$spend), 4), collapse = ", "))
     else NULL,
     paste0("Expected sample size under H0: ", round(d$en[1], 1)),
@@ -1525,8 +1544,15 @@ ui <- navbarPage(
                           "Two-sided asymmetric, non-binding futility" =
                             "two-sided asymmetric, non-binding",
                           "Two-sided asymmetric, binding futility" =
-                            "two-sided asymmetric, binding"),
+                            "two-sided asymmetric, binding",
+                          "Two-sided asymmetric, non-binding futility [H0 spending]" =
+                            "two-sided asymmetric, non-binding [H0 spending]",
+                          "Two-sided asymmetric, binding futility [H0 spending]" =
+                            "two-sided asymmetric, binding [H0 spending]"),
                         selected = "one-sided"),
+            helpText("Asymmetric options use beta-spending under H1 by default; ",
+                     "[H0 spending] options compute lower-bound spending under H0. ",
+                     "Binding futility assumes stopping if the lower bound is crossed."),
             h5("Upper spending"),
             selectInput("sfu_name", "Spending function",
                         choices = SPENDING_CHOICES, selected = "LDOF"),
@@ -1571,7 +1597,7 @@ ui <- navbarPage(
             conditionalPanel(
               "input.sfl_name == 'Points'",
               textInput("sfl_points_a",
-                        "Cumulative beta-spend at interim analyses
+                        "Cumulative lower-bound spend at interim analyses
                         (comma-separated proportions)",
                         value = "0.4"),
               helpText("One proportion per interim analysis, increasing,
@@ -2031,12 +2057,13 @@ server <- function(input, output, session) {
       paste(round(d$upper$spend, 4), collapse = ", "), "\n",
       "Cumulative alpha spent: ",
       paste(round(cumsum(d$upper$spend), 4), collapse = ", "), "\n",
-      if (!is.null(d$lower$spend) && any(d$lower$spend > 0))
-        paste0("Beta spent at each analysis: ",
+      if (!is.null(d$lower$spend) && any(d$lower$spend > 0)) {
+        lbl <- lower_spend_labels(d$test.type)
+        paste0(lbl$each,
                paste(round(d$lower$spend, 4), collapse = ", "), "\n",
-               "Cumulative beta spent: ",
+               lbl$cum,
                paste(round(cumsum(d$lower$spend), 4), collapse = ", "))
-      else "Lower spending: none"
+      } else "Lower spending: none"
     )
   })
 

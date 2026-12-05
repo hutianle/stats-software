@@ -170,6 +170,41 @@ ok("binding asymmetric maps to test.type 3",
          design_text(b_beta_b$design, b_beta_b$info)) &&
    grepl("test\\.type = 3", design_code(p_beta_b)))
 
+ok("testing_to_test_type maps all 6 options correctly",
+   identical(testing_to_test_type("one-sided"), 1L) &&
+   identical(testing_to_test_type("two-sided symmetric"), 2L) &&
+   identical(testing_to_test_type("two-sided asymmetric, non-binding"), 4L) &&
+   identical(testing_to_test_type("two-sided asymmetric, binding"), 3L) &&
+   identical(testing_to_test_type("two-sided asymmetric, non-binding [H0 spending]"), 6L) &&
+   identical(testing_to_test_type("two-sided asymmetric, binding [H0 spending]"), 5L))
+
+p_h0_nb <- base_p; p_h0_nb$testing <- "two-sided asymmetric, non-binding [H0 spending]"
+p_h0_nb$sfl_name <- "LDOF"
+b_h0_nb <- check_design("Two-sided, H0-spending non-binding LDOF", p_h0_nb)
+ok("non-binding [H0 spending] maps to test.type 6",
+   !is.null(b_h0_nb) && identical(b_h0_nb$design$test.type, 6L) &&
+   grepl("Test type: 6 \\(two-sided asymmetric, H0 lower-bound spending, non-binding futility\\)",
+         design_text(b_h0_nb$design, b_h0_nb$info)) &&
+   grepl("Cumulative H0 lower-bound spent:",
+         design_text(b_h0_nb$design, b_h0_nb$info)) &&
+   grepl("test\\.type = 6", design_code(p_h0_nb)))
+
+p_h0_b <- base_p; p_h0_b$testing <- "two-sided asymmetric, binding [H0 spending]"
+p_h0_b$sfl_name <- "LDOF"
+b_h0_b <- check_design("Two-sided, H0-spending binding LDOF", p_h0_b)
+ok("binding [H0 spending] maps to test.type 5",
+   !is.null(b_h0_b) && identical(b_h0_b$design$test.type, 5L) &&
+   grepl("Test type: 5 \\(two-sided asymmetric, H0 lower-bound spending, binding futility\\)",
+         design_text(b_h0_b$design, b_h0_b$info)) &&
+   grepl("Cumulative H0 lower-bound spent:",
+         design_text(b_h0_b$design, b_h0_b$info)) &&
+   grepl("test\\.type = 5", design_code(p_h0_b)))
+
+p_h0_none <- p_h0_nb; p_h0_none$sfl_name <- "None"
+b_h0_none <- build_design(p_h0_none)
+ok("H0-spending asymmetric testing rejects sfl_name == None",
+   is.null(b_h0_none$design) && !is.null(b_h0_none$error))
+
 cat("\n=== 8. Bound update via update_design_bounds ===\n")
 x <- gsDesign(k = 3, test.type = 1, alpha = 0.025, beta = 0.1,
               sfu = sfLDOF, timing = c(0.5, 0.75, 1), n.fix = 100)
@@ -381,6 +416,53 @@ if (!is.null(b_ref)) {
   ok("reference scenario bounds_z and bounds_p plots carry event labels",
      identical(gb_z$layout$panel_params[[1]]$x$get_labels(), lbl_ref) &&
      identical(gb_p$layout$panel_params[[1]]$x$get_labels(), lbl_ref))
+}
+
+# Reference scenario for [H0 spending] options (test.type 6 and 5) vs direct gsSurv
+p_ref_h0_nb <- p_ref
+p_ref_h0_nb$testing <- "two-sided asymmetric, non-binding [H0 spending]"
+b_ref_h0_nb <- check_design("Reference scenario H0 non-binding (test.type 6)", p_ref_h0_nb)
+if (!is.null(b_ref_h0_nb)) {
+  d_ref6 <- b_ref_h0_nb$design
+  direct6 <- gsSurv(k = 3, test.type = 6, alpha = 0.025, beta = 0.1,
+                    timing = (1:3) / 3, sfu = sfLDOF, sfl = sfLDOF,
+                    lambdaC = log(2) / 6, hr = 0.6, hr0 = 1, eta = 0.01,
+                    gamma = c(2.5, 5, 7.5, 10), R = c(2, 2, 2, 6),
+                    T = 18, minfup = 6, ratio = 1, method = "LachinFoulkes")
+  cat("Reference H0 non-binding (test.type = 6): upper Z =",
+      round(d_ref6$upper$bound, 4), "| lower Z =", round(d_ref6$lower$bound, 4), "\n")
+  ok("reference scenario H0 non-binding test.type is 6", identical(d_ref6$test.type, 6L))
+  ok("reference scenario H0 non-binding efficacy Z matches 3.7103, 2.5114, 1.9930 (+/-0.001)",
+     all(abs(d_ref6$upper$bound - c(3.7103, 2.5114, 1.9930)) < 0.001))
+  ok("reference scenario H0 non-binding futility Z matches 1.9688, 1.7046, 1.9930 (+/-0.01)",
+     all(abs(d_ref6$lower$bound - c(1.9688, 1.7046, 1.9930)) < 0.01))
+  ok("reference scenario H0 non-binding matches direct gsSurv call",
+     all(abs(d_ref6$upper$bound - direct6$upper$bound) < 1e-9) &&
+     all(abs(d_ref6$lower$bound - direct6$lower$bound) < 1e-9) &&
+     abs(max(d_ref6$N) - max(direct6$N)) < 1e-9)
+}
+
+p_ref_h0_b <- p_ref
+p_ref_h0_b$testing <- "two-sided asymmetric, binding [H0 spending]"
+b_ref_h0_b <- check_design("Reference scenario H0 binding (test.type 5)", p_ref_h0_b)
+if (!is.null(b_ref_h0_b)) {
+  d_ref5 <- b_ref_h0_b$design
+  direct5 <- gsSurv(k = 3, test.type = 5, alpha = 0.025, beta = 0.1,
+                    timing = (1:3) / 3, sfu = sfLDOF, sfl = sfLDOF,
+                    lambdaC = log(2) / 6, hr = 0.6, hr0 = 1, eta = 0.01,
+                    gamma = c(2.5, 5, 7.5, 10), R = c(2, 2, 2, 6),
+                    T = 18, minfup = 6, ratio = 1, method = "LachinFoulkes")
+  cat("Reference H0 binding (test.type = 5): upper Z =",
+      round(d_ref5$upper$bound, 4), "| lower Z =", round(d_ref5$lower$bound, 4), "\n")
+  ok("reference scenario H0 binding test.type is 5", identical(d_ref5$test.type, 5L))
+  ok("reference scenario H0 binding efficacy Z matches 3.7103, 2.3157, 0.8742 (+/-0.01)",
+     all(abs(d_ref5$upper$bound - c(3.7103, 2.3157, 0.8742)) < 0.01))
+  ok("reference scenario H0 binding futility Z matches 1.7138, 1.0866, 0.8742 (+/-0.02)",
+     all(abs(d_ref5$lower$bound - c(1.7138, 1.0866, 0.8742)) < 0.02))
+  ok("reference scenario H0 binding matches direct gsSurv call",
+     all(abs(d_ref5$upper$bound - direct5$upper$bound) < 1e-9) &&
+     all(abs(d_ref5$lower$bound - direct5$lower$bound) < 1e-9) &&
+     abs(max(d_ref5$N) - max(direct5$N)) < 1e-9)
 }
 
 # App defaults: bounds plot event counts match Tabular tab (166, 332).
