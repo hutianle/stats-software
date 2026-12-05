@@ -154,7 +154,21 @@ p_pts <- base_p; p_pts$sfu_name <- "Points"; p_pts$sfu_points_a <- "0.4"
 invisible(check_design("Custom points upper", p_pts))
 p_beta <- base_p; p_beta$testing <- "two-sided asymmetric, non-binding"
 p_beta$sfl_name <- "LDOF"
-invisible(check_design("Two-sided, beta-spending LDOF", p_beta))
+b_beta_nb <- check_design("Two-sided, beta-spending non-binding LDOF", p_beta)
+ok("non-binding asymmetric maps to test.type 4",
+   !is.null(b_beta_nb) && identical(b_beta_nb$design$test.type, 4L) &&
+   grepl("Test type: 4 \\(two-sided asymmetric, beta-spending, non-binding futility\\)",
+         design_text(b_beta_nb$design, b_beta_nb$info)) &&
+   grepl("test\\.type = 4", design_code(p_beta)))
+
+p_beta_b <- base_p; p_beta_b$testing <- "two-sided asymmetric, binding"
+p_beta_b$sfl_name <- "LDOF"
+b_beta_b <- check_design("Two-sided, beta-spending binding LDOF", p_beta_b)
+ok("binding asymmetric maps to test.type 3",
+   !is.null(b_beta_b) && identical(b_beta_b$design$test.type, 3L) &&
+   grepl("Test type: 3 \\(two-sided asymmetric, beta-spending, binding futility\\)",
+         design_text(b_beta_b$design, b_beta_b$info)) &&
+   grepl("test\\.type = 3", design_code(p_beta_b)))
 
 cat("\n=== 8. Bound update via update_design_bounds ===\n")
 x <- gsDesign(k = 3, test.type = 1, alpha = 0.025, beta = 0.1,
@@ -295,5 +309,97 @@ ev4 <- tryCatch({ eval(parse(text = sc_hr), envir = env4); env4$ssr },
 ok("ssr_code with observed HR runs and reproduces ssrCP n2",
    !inherits(ev4, "error") &&
    abs(ev4$dat$n2 - res_tte_hr$total_info) < 1e-4)
+
+cat("\n=== 10. Enrollment model, Lachin-Foulkes, reference scenario, bounds plots ===\n")
+enr_step <- enrollment_gamma_R(rate = 10, rampup = 6, duration = 12)
+ok("enrollment_gamma_R step model sums to total duration 12",
+   identical(enr_step$gamma, c(5, 10)) &&
+   identical(enr_step$R, c(6, 6)) &&
+   abs(sum(enr_step$R) - 12) < 1e-12)
+
+enr_lin <- enrollment_gamma_R(rate = 10, rampup = 6, duration = 12, model = "linear")
+ok("enrollment_gamma_R linear model uses 3 ramp steps + steady state summing to 12",
+   identical(enr_lin$gamma, c(2.5, 5, 7.5, 10)) &&
+   identical(enr_lin$R, c(2, 2, 2, 6)) &&
+   abs(sum(enr_lin$R) - 12) < 1e-12)
+
+enr_clamp <- enrollment_gamma_R(rate = 10, rampup = 12, duration = 12)
+enr_clamp2 <- enrollment_gamma_R(rate = 10, rampup = 15, duration = 12)
+ok("enrollment_gamma_R handles rampup >= duration safely",
+   identical(enr_clamp$R, 12) && identical(enr_clamp2$R, 12))
+
+p_bad_ramp <- base_p; p_bad_ramp$rampup <- 12; p_bad_ramp$enroll_duration <- 12
+b_bad_ramp <- build_design(p_bad_ramp)
+ok("build_design rejects rampup >= enroll_duration with clear message",
+   is.null(b_bad_ramp$design) && !is.null(b_bad_ramp$error) &&
+   grepl("ramp-up", b_bad_ramp$error, ignore.case = TRUE))
+
+# Reference scenario (gsDesign official app comparison)
+p_ref <- base_p
+p_ref$hr <- 0.6; p_ref$hr0 <- 1; p_ref$alpha <- 0.025; p_ref$power <- 0.9
+p_ref$n_interim <- 2L; p_ref$equal_spacing <- TRUE
+p_ref$testing <- "two-sided asymmetric, non-binding"
+p_ref$sfu_name <- "LDOF"; p_ref$sfl_name <- "LDOF"
+p_ref$control_spec <- "median"; p_ref$control_median <- 6; p_ref$eta <- 0.01
+p_ref$enroll_duration <- 12; p_ref$rampup <- 6; p_ref$minfup <- 6
+p_ref$study_duration <- 18
+p_ref$adjust_var <- "Vary enrollment rate (Lachin-Foulkes)"
+
+b_ref <- check_design("Reference scenario (Lachin-Foulkes)", p_ref)
+if (!is.null(b_ref)) {
+  d_ref <- b_ref$design
+  cat("Reference scenario: test.type =", d_ref$test.type,
+      "N =", round(max(d_ref$N), 2),
+      "events =", round(d_ref$n.I[d_ref$k], 2), "\n")
+  cat("  upper Z =", round(d_ref$upper$bound, 4), "\n")
+  cat("  lower Z =", round(d_ref$lower$bound, 4), "\n")
+  cat("  gamma   =", round(as.numeric(d_ref$gamma), 2),
+      "R =", d_ref$R, "\n")
+  ok("reference scenario test.type is 4", identical(d_ref$test.type, 4L))
+  ok("reference scenario efficacy Z matches 3.7103, 2.5114, 1.9930 (+/-0.001)",
+     all(abs(d_ref$upper$bound - c(3.7103, 2.5114, 1.9930)) < 0.001))
+  ok("reference scenario futility Z matches -0.69, 1.01, 1.993 (+/-0.01)",
+     all(abs(d_ref$lower$bound - c(-0.69, 1.01, 1.993)) < 0.01))
+  ok("reference scenario N ~ 296 and events ~ 171 (+/-5%)",
+     abs(max(d_ref$N) - 296) / 296 <= 0.05 &&
+     abs(d_ref$n.I[d_ref$k] - 171) / 171 <= 0.05)
+
+  # Bounds plots event counts must match Tabular tab exactly and never say "N=".
+  tb_ref <- as.data.frame(design_table(d_ref, b_ref$info))
+  ev_rows <- tb_ref$Analysis[grepl("^Events:", tb_ref$Analysis)]
+  ev_tab <- as.numeric(sub("^Events:\\s*", "", ev_rows))
+  ev_plot <- bounds_plot_counts(d_ref, b_ref$info)
+  lbl_ref <- bounds_x_labels(d_ref, b_ref$info)
+  ok("reference scenario bounds plot counts match Tabular tab (57, 114, 171)",
+     identical(ev_plot, c(57, 114, 171)) && identical(ev_plot, ev_tab) &&
+     all(grepl("events$", lbl_ref)) && !any(grepl("N=", lbl_ref)))
+
+  pz_ref <- build_design_plot(d_ref, b_ref$info, "bounds_z")
+  pp_ref <- build_design_plot(d_ref, b_ref$info, "bounds_p")
+  gb_z <- ggplot2::ggplot_build(pz_ref)
+  gb_p <- ggplot2::ggplot_build(pp_ref)
+  ok("reference scenario bounds_z and bounds_p plots carry event labels",
+     identical(gb_z$layout$panel_params[[1]]$x$get_labels(), lbl_ref) &&
+     identical(gb_p$layout$panel_params[[1]]$x$get_labels(), lbl_ref))
+}
+
+# App defaults: bounds plot event counts match Tabular tab (166, 332).
+tb_def <- as.data.frame(design_table(b_tte$design, b_tte$info))
+ev_def_tab <- as.numeric(sub("^Events:\\s*", "",
+                             tb_def$Analysis[grepl("^Events:", tb_def$Analysis)]))
+ev_def_plot <- bounds_plot_counts(b_tte$design, b_tte$info)
+lbl_def <- bounds_x_labels(b_tte$design, b_tte$info)
+ok("default TTE bounds plot counts match Tabular tab",
+   identical(ev_def_plot, ev_def_tab) &&
+   all(grepl("events$", lbl_def)) && !any(grepl("N=", lbl_def)))
+
+# Non-TTE (Binomial): bounds plot N matches Tabular tab.
+tb_bin <- as.data.frame(design_table(b_bin$design, b_bin$info))
+n_bin_tab <- as.numeric(sub("^N:\\s*", "",
+                            tb_bin$Analysis[grepl("^N:", tb_bin$Analysis)]))
+n_bin_plot <- bounds_plot_counts(b_bin$design, b_bin$info)
+lbl_bin <- bounds_x_labels(b_bin$design, b_bin$info)
+ok("Binomial bounds plot N matches Tabular tab",
+   identical(n_bin_plot, n_bin_tab) && all(grepl("N = ", lbl_bin)))
 
 cat("\nDone.\n")

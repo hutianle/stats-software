@@ -174,14 +174,44 @@ control_hazard <- function(spec, median, fail_rate, fail_time,
   )
 }
 
-# Piecewise enrollment (ramp-up): half the steady-state rate during the
-# ramp-up period, then the steady-state rate. gsSurv scales both rates by
-# the same factor to obtain the desired power.
-enrollment_gamma_R <- function(rate, rampup, duration) {
-  if (!is.null(rampup) && rampup > 0) {
-    list(gamma = c(rate / 2, rate), R = c(rampup, duration))
+# Map UI testing selection to gsDesign's integer test.type.
+# 1 = one-sided; 2 = two-sided symmetric;
+# 3 = two-sided asymmetric, beta-spending, binding futility;
+# 4 = two-sided asymmetric, beta-spending, non-binding futility.
+testing_to_test_type <- function(testing) {
+  switch(testing,
+    "one-sided" = 1L,
+    "two-sided symmetric" = 2L,
+    "two-sided asymmetric, non-binding" = 4L,
+    "two-sided asymmetric, binding" = 3L,
+    1L
+  )
+}
+
+# Piecewise enrollment (ramp-up) where rampup is part of total `duration`.
+# - model = "step": half the steady-state rate during ramp-up, then steady-state.
+# - model = "linear": Lachin-Foulkes linear ramp (3 equal steps at 1/4, 2/4, 3/4
+#   of the steady-state rate over rampup, then steady-state for duration - rampup).
+# If rampup >= duration, falls back to no ramp-up so sum(R) always equals duration.
+enrollment_gamma_R <- function(rate, rampup, duration, model = c("step", "linear")) {
+  model <- match.arg(model)
+  has_rampup <- !is.null(rampup) && length(rampup) == 1L && is.finite(rampup) &&
+    rampup > 0 && !is.null(duration) && length(duration) == 1L &&
+    is.finite(duration) && rampup < duration
+  if (!has_rampup) {
+    return(list(gamma = rate, R = duration))
+  }
+  steady_dur <- duration - rampup
+  if (model == "linear") {
+    list(
+      gamma = rate * c(0.25, 0.5, 0.75, 1),
+      R = c(rep(rampup / 3, 3), steady_dur)
+    )
   } else {
-    list(gamma = rate, R = duration)
+    list(
+      gamma = c(rate / 2, rate),
+      R = c(rampup, steady_dur)
+    )
   }
 }
 
@@ -224,15 +254,13 @@ build_design <- function(p) {
                             points = parse_num_vector(p$sfl_points_a)))
   }
 
-  test.type <- switch(p$testing,
-    "one-sided" = 1L,
-    "two-sided symmetric" = 2L,
-    "two-sided asymmetric, non-binding" = 6L,
-    "two-sided asymmetric, binding" = 5L,
-    1L
-  )
+  test.type <- testing_to_test_type(p$testing)
   # For a two-sided symmetric design the lower bound mirrors the upper bound.
   if (test.type == 2L) sfl <- sfu
+  if (test.type %in% c(3L, 4L) && is.null(sfl$fn)) {
+    return(list(design = NULL, info = NULL,
+                error = "Please select a lower spending function for asymmetric two-sided testing."))
+  }
 
   alpha <- p$alpha
   beta <- 1 - p$power
@@ -248,11 +276,22 @@ build_design <- function(p) {
 
   d <- tryCatch({
     if (p$endpoint == "Time-to-event") {
+      if (!is.null(p$rampup) && is.finite(p$rampup) && p$rampup > 0 &&
+          !is.null(p$enroll_duration) && is.finite(p$enroll_duration) &&
+          p$rampup >= p$enroll_duration) {
+        stop("Enrollment ramp-up duration must be less than total enrollment duration.")
+      }
       lambdaC <- control_hazard(p$control_spec, p$control_median,
                                 p$control_fail_rate, p$control_fail_time,
                                 p$control_surv_rate, p$control_surv_time)
       info$lambdaC <- lambdaC
-      enr <- enrollment_gamma_R(p$enroll_rate, p$rampup, p$enroll_duration)
+      enr_model <- if (identical(p$adjust_var, "Vary enrollment rate (Lachin-Foulkes)")) {
+        "linear"
+      } else {
+        "step"
+      }
+      enr <- enrollment_gamma_R(p$enroll_rate, p$rampup, p$enroll_duration,
+                                model = enr_model)
       if (identical(p$timing_type, "Calendar-based")) {
         # Analyses at fixed calendar times; spending by information
         # fraction at those times (gsSurvCalendar default).
@@ -313,6 +352,21 @@ build_design <- function(p) {
         info$gamma_derived <- d$gamma
         info$study_duration_solved <- d$T[d$k]
         info$enroll_duration_solved <- d$R
+        d
+      } else if (identical(p$adjust_var, "Vary enrollment rate (Lachin-Foulkes)")) {
+        # Lachin-Foulkes linear ramp: solve for steady-state enrollment rate
+        # with enrollment duration fixed and ramp-up included within duration.
+        d <- gsSurv(k = k, test.type = test.type, alpha = alpha, beta = beta,
+                    timing = timing, sfu = sfu$fn, sfupar = sfu$par,
+                    sfl = sfl$fn, sflpar = sfl$par,
+                    lambdaC = lambdaC, hr = p$hr, hr0 = p$hr0, eta = p$eta,
+                    gamma = enr$gamma, R = enr$R,
+                    T = p$study_duration, minfup = p$minfup, ratio = p$ratio,
+                    method = "LachinFoulkes")
+        info$n_total <- max(d$N)
+        info$n_events <- d$n.I[d$k]
+        info$gamma_derived <- d$gamma
+        info$study_duration <- d$T[d$k]
         d
       } else {
         # "Sample size": gsSurv scales the enrollment rate (gamma) to
@@ -883,6 +937,124 @@ design_table <- function(d, info) {
   }
 }
 
+# Per-analysis counts for bounds plots, matching gsBoundSummary():
+# cumulative events for time-to-event designs, cumulative N otherwise.
+bounds_plot_counts <- function(d, info = NULL) {
+  n_i <- d$n.I
+  if (inherits(d, "gsSurv")) {
+    rounded <- round(n_i)
+    close <- is.finite(n_i) &
+      abs(n_i - rounded) <= sqrt(.Machine$double.eps) * pmax(1, abs(n_i))
+    n_i[close] <- rounded[close]
+    ceiling(n_i)
+  } else if (!is.null(d$n.fix) && d$n.fix > 1) {
+    ceiling(n_i)
+  } else {
+    round(n_i, 2)
+  }
+}
+
+bounds_x_labels <- function(d, info = NULL) {
+  counts <- bounds_plot_counts(d, info)
+  frac_lbl <- round(d$timing, 2)
+  if (is_survival_design(d, info)) {
+    paste0(frac_lbl, "\n", counts, " events")
+  } else {
+    paste0(frac_lbl, "\nN = ", counts)
+  }
+}
+
+build_design_plot <- function(d, info, plot_type) {
+  k <- d$k
+  timing <- d$timing
+  is_tte <- is_survival_design(d, info)
+  x_labels <- bounds_x_labels(d, info)
+  x_title <- if (is_tte) {
+    "Information fraction (cumulative events)"
+  } else {
+    "Information fraction (cumulative N)"
+  }
+  if (plot_type == "bounds_z") {
+    df <- data.frame(
+      Analysis = rep(1:k, 2),
+      Information = rep(timing, 2),
+      Z = c(d$upper$bound,
+            if (!is.null(d$lower$bound)) d$lower$bound else rep(NA, k)),
+      Bound = rep(c("Efficacy (upper)", "Futility (lower)"),
+                  each = k)
+    )
+    df <- df[is.finite(df$Z), ]
+    ggplot(df, aes(x = Information, y = Z, color = Bound)) +
+      geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+      geom_line(linewidth = 1) + geom_point(size = 3) +
+      geom_text(aes(label = round(Z, 2)), vjust = -0.9, size = 3.5,
+                show.legend = FALSE) +
+      scale_x_continuous(breaks = timing, labels = x_labels,
+                         expand = expansion(mult = c(0.08, 0.08))) +
+      labs(title = "Group sequential boundaries (Z-scale)",
+           x = x_title, y = "Critical value (Z)") +
+      theme_minimal(base_size = 13) + theme(legend.position = "bottom")
+  } else if (plot_type == "bounds_p") {
+    df <- data.frame(
+      Analysis = rep(1:k, 2),
+      Information = rep(timing, 2),
+      p = c(1 - pnorm(d$upper$bound),
+            if (!is.null(d$lower$bound)) pnorm(d$lower$bound)
+            else rep(NA, k)),
+      Bound = rep(c("Efficacy (upper)", "Futility (lower)"), each = k)
+    )
+    df <- df[is.finite(df$p), ]
+    ggplot(df, aes(x = Information, y = p, color = Bound)) +
+      geom_line(linewidth = 1) + geom_point(size = 3) +
+      geom_text(aes(label = signif(p, 3)), vjust = -0.9, size = 3.5,
+                show.legend = FALSE) +
+      scale_x_continuous(breaks = timing, labels = x_labels,
+                         expand = expansion(mult = c(0.08, 0.08))) +
+      scale_y_log10() +
+      labs(title = "Nominal p-value bounds (one-sided)",
+           x = x_title, y = "Nominal p-value (log scale)") +
+      theme_minimal(base_size = 13) + theme(legend.position = "bottom")
+  } else if (plot_type == "power") {
+    # gsProbability gives per-analysis crossing probabilities; the
+    # cumulative curve is their running sum.
+    cum1 <- cumsum(crossing_probs(d, d$delta))
+    cum0 <- cumsum(crossing_probs(d, 0))
+    df <- data.frame(
+      Analysis = rep(1:k, 2),
+      Information = rep(timing, 2),
+      Prob = c(cum1, cum0),
+      Scenario = rep(c("Under H1 (power)", "Under H0 (type I error)"),
+                     each = k)
+    )
+    ggplot(df, aes(x = Information, y = Prob, color = Scenario)) +
+      geom_line(linewidth = 1) + geom_point(size = 3) +
+      geom_text(aes(label = round(Prob, 3)), vjust = -0.9, size = 3.5,
+                show.legend = FALSE) +
+      scale_x_continuous(breaks = timing, labels = round(timing, 2)) +
+      ylim(0, 1) +
+      labs(title = "Cumulative probability of crossing the efficacy bound",
+           x = "Information fraction", y = "Cumulative probability") +
+      theme_minimal(base_size = 13) + theme(legend.position = "bottom")
+  } else { # enrollment / events over time (TTE)
+    if (!inherits(d, "gsSurv")) {
+      plot.new()
+      title("Enrollment and events plot is available for time-to-event designs only.")
+      return(invisible())
+    }
+    tt <- d$T
+    ev <- d$eDC + d$eDE
+    df <- data.frame(Time = tt, Events = ev)
+    ggplot(df, aes(x = Time, y = Events)) +
+      geom_line(linewidth = 1, color = "steelblue") +
+      geom_point(size = 3, color = "steelblue") +
+      geom_text(aes(label = round(Events, 1)), vjust = -0.9, size = 3.5) +
+      labs(title = "Expected cumulative events at each analysis",
+           x = paste0("Calendar time (", info$time_units, ")"),
+           y = "Expected events") +
+      theme_minimal(base_size = 13)
+  }
+}
+
 # Short textual summary of a design.
 design_text <- function(d, info) {
   # d$en is a length-2 vector: expected sample size under H0, then under H1.
@@ -905,10 +1077,10 @@ design_text <- function(d, info) {
            switch(as.character(d$test.type),
              "1" = " (one-sided)",
              "2" = " (two-sided symmetric)",
-             "3" = " (two-sided asymmetric, non-binding futility)",
-             "4" = " (two-sided asymmetric, binding futility)",
-             "5" = " (two-sided asymmetric, beta-spending, binding futility)",
-             "6" = " (two-sided asymmetric, beta-spending, non-binding futility)",
+             "3" = " (two-sided asymmetric, beta-spending, binding futility)",
+             "4" = " (two-sided asymmetric, beta-spending, non-binding futility)",
+             "5" = " (two-sided asymmetric, H0 lower-bound spending, binding futility)",
+             "6" = " (two-sided asymmetric, H0 lower-bound spending, non-binding futility)",
              "")),
     paste0("Upper spending function: ", info$sfu_name,
            if (!is.null(d$upper$param)) paste0(" (parameter: ",
@@ -978,10 +1150,7 @@ design_code <- function(p) {
   } else {
     sprintf("timing = c(%s, 1)", p$info_frac)
   }
-  test.type <- switch(p$testing,
-    "one-sided" = 1L, "two-sided symmetric" = 2L,
-    "two-sided asymmetric, non-binding" = 6L,
-    "two-sided asymmetric, binding" = 5L, 1L)
+  test.type <- testing_to_test_type(p$testing)
   common <- sprintf(paste0(
     "  k = %d, test.type = %d, alpha = %s, beta = %s,\n",
     "  %s,\n",
@@ -1008,12 +1177,22 @@ design_code <- function(p) {
   lambdaC <- control_hazard(p$control_spec, p$control_median,
                             p$control_fail_rate, p$control_fail_time,
                             p$control_surv_rate, p$control_surv_time)
+  enr_model <- if (identical(p$adjust_var, "Vary enrollment rate (Lachin-Foulkes)")) {
+    "linear"
+  } else {
+    "step"
+  }
+  enr <- enrollment_gamma_R(p$enroll_rate, p$rampup, p$enroll_duration,
+                            model = enr_model)
   gamma_R <- function() {
-    if (!is.null(p$rampup) && p$rampup > 0) {
-      sprintf("gamma = c(%s, %s), R = c(%s, %s)",
-              p$enroll_rate / 2, p$enroll_rate, p$rampup, p$enroll_duration)
+    if (length(enr$gamma) > 1L) {
+      sprintf("gamma = c(%s), R = c(%s)",
+              paste(as.character(signif(enr$gamma, 15)), collapse = ", "),
+              paste(as.character(signif(enr$R, 15)), collapse = ", "))
     } else {
-      sprintf("gamma = %s, R = %s", p$enroll_rate, p$enroll_duration)
+      sprintf("gamma = %s, R = %s",
+              as.character(signif(enr$gamma, 15)),
+              as.character(signif(enr$R, 15)))
     }
   }
   body <- switch(p$endpoint,
@@ -1043,6 +1222,13 @@ design_code <- function(p) {
                        "  %s, T = NULL, minfup = %s, ratio = %s)"),
                 common, format(lambdaC, digits = 6), p$hr, p$hr0, p$eta,
                 gamma_R(), p$minfup, p$ratio)
+      } else if (identical(p$adjust_var, "Vary enrollment rate (Lachin-Foulkes)")) {
+        sprintf(paste0("x <- gsSurv(\n%s,\n",
+                       "  lambdaC = %s, hr = %s, hr0 = %s, eta = %s,\n",
+                       "  %s, T = %s, minfup = %s, ratio = %s,\n",
+                       "  method = \"LachinFoulkes\")"),
+                common, format(lambdaC, digits = 6), p$hr, p$hr0, p$eta,
+                gamma_R(), p$study_duration, p$minfup, p$ratio)
       } else {
         sprintf(paste0("x <- gsSurv(\n%s,\n",
                        "  lambdaC = %s, hr = %s, hr0 = %s, eta = %s,\n",
@@ -1240,8 +1426,16 @@ ui <- navbarPage(
               selectInput("adjust_var",
                           "Variable to adjust to obtain desired power",
                           choices = c("Sample size", "Number of events",
-                                      "Study duration"),
+                                      "Study duration",
+                                      "Vary enrollment rate (Lachin-Foulkes)"),
                           selected = "Sample size"),
+              helpText("'Sample size' scales the enrollment rate using a
+                       half-rate ramp-up; 'Number of events' solves fixed-design
+                       events via nSurvival; 'Study duration' holds the
+                       enrollment rate fixed and solves for T; 'Vary enrollment
+                       rate (Lachin-Foulkes)' solves for the steady-state
+                       enrollment rate using a linear ramp from 0 to full rate
+                       over the ramp-up period."),
               numericInput("hr", "Hazard ratio (H1)", value = 0.7,
                            min = 0.01, max = 5, step = 0.01),
               numericInput("hr0", "Hazard ratio (H0)", value = 1,
@@ -1446,13 +1640,16 @@ ui <- navbarPage(
                            value = 0, min = 0, step = 0.5),
               numericInput("study_duration", "Maximum time (study duration)",
                            value = 24, min = 0.1, step = 0.5),
-              helpText("When 'Sample size' is the variable to adjust,
-                       gsSurv scales the enrollment rate to obtain the
-                       desired power with the given enrollment duration.
-                       When 'Study duration' is the variable to adjust,
-                       the study duration is solved for with the
-                       enrollment rate held fixed. During ramp-up,
-                       enrollment runs at half the steady-state rate.")
+              helpText("Ramp-up is included within the total enrollment duration
+                       (ramp-up followed by steady-state enrollment for the
+                       remaining duration). When 'Sample size' is selected,
+                       gsSurv scales the enrollment rate using a half-rate
+                       ramp-up. When 'Vary enrollment rate (Lachin-Foulkes)' is
+                       selected, enrollment rises linearly from 0 to the
+                       steady-state rate over the ramp-up period, then remains
+                       constant, and gsSurv solves for the steady-state rate.
+                       When 'Study duration' is selected, study duration T is
+                       solved for with the enrollment rate held fixed.")
             ),
             conditionalPanel(
               "input.endpoint != 'Time-to-event'",
@@ -1848,85 +2045,7 @@ server <- function(input, output, session) {
     d <- design_obj()
     info <- design_info()
     req(d, info)
-    k <- d$k
-    timing <- d$timing
-    if (input$plot_type == "bounds_z") {
-      df <- data.frame(
-        Analysis = rep(1:k, 2),
-        Information = rep(timing, 2),
-        Z = c(d$upper$bound,
-              if (!is.null(d$lower$bound)) d$lower$bound else rep(NA, k)),
-        Bound = rep(c("Efficacy (upper)", "Futility (lower)"),
-                    each = k)
-      )
-      df <- df[is.finite(df$Z), ]
-      ggplot(df, aes(x = Information, y = Z, color = Bound)) +
-        geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
-        geom_line(linewidth = 1) + geom_point(size = 3) +
-        geom_text(aes(label = round(Z, 2)), vjust = -0.9, size = 3.5,
-                  show.legend = FALSE) +
-        scale_x_continuous(breaks = timing, labels = round(timing, 2)) +
-        labs(title = "Group sequential boundaries (Z-scale)",
-             x = "Information fraction", y = "Critical value (Z)") +
-        theme_minimal(base_size = 13) + theme(legend.position = "bottom")
-    } else if (input$plot_type == "bounds_p") {
-      df <- data.frame(
-        Analysis = rep(1:k, 2),
-        Information = rep(timing, 2),
-        p = c(1 - pnorm(d$upper$bound),
-              if (!is.null(d$lower$bound)) pnorm(d$lower$bound)
-              else rep(NA, k)),
-        Bound = rep(c("Efficacy (upper)", "Futility (lower)"), each = k)
-      )
-      df <- df[is.finite(df$p), ]
-      ggplot(df, aes(x = Information, y = p, color = Bound)) +
-        geom_line(linewidth = 1) + geom_point(size = 3) +
-        geom_text(aes(label = signif(p, 3)), vjust = -0.9, size = 3.5,
-                  show.legend = FALSE) +
-        scale_x_continuous(breaks = timing, labels = round(timing, 2)) +
-        scale_y_log10() +
-        labs(title = "Nominal p-value bounds (one-sided)",
-             x = "Information fraction", y = "Nominal p-value (log scale)") +
-        theme_minimal(base_size = 13) + theme(legend.position = "bottom")
-    } else if (input$plot_type == "power") {
-      # gsProbability gives per-analysis crossing probabilities; the
-      # cumulative curve is their running sum.
-      cum1 <- cumsum(crossing_probs(d, d$delta))
-      cum0 <- cumsum(crossing_probs(d, 0))
-      df <- data.frame(
-        Analysis = rep(1:k, 2),
-        Information = rep(timing, 2),
-        Prob = c(cum1, cum0),
-        Scenario = rep(c("Under H1 (power)", "Under H0 (type I error)"),
-                       each = k)
-      )
-      ggplot(df, aes(x = Information, y = Prob, color = Scenario)) +
-        geom_line(linewidth = 1) + geom_point(size = 3) +
-        geom_text(aes(label = round(Prob, 3)), vjust = -0.9, size = 3.5,
-                  show.legend = FALSE) +
-        scale_x_continuous(breaks = timing, labels = round(timing, 2)) +
-        ylim(0, 1) +
-        labs(title = "Cumulative probability of crossing the efficacy bound",
-             x = "Information fraction", y = "Cumulative probability") +
-        theme_minimal(base_size = 13) + theme(legend.position = "bottom")
-    } else { # enrollment / events over time (TTE)
-      if (!inherits(d, "gsSurv")) {
-        plot.new()
-        title("Enrollment and events plot is available for time-to-event designs only.")
-        return(invisible())
-      }
-      tt <- d$T
-      ev <- d$eDC + d$eDE
-      df <- data.frame(Time = tt, Events = ev)
-      ggplot(df, aes(x = Time, y = Events)) +
-        geom_line(linewidth = 1, color = "steelblue") +
-        geom_point(size = 3, color = "steelblue") +
-        geom_text(aes(label = round(Events, 1)), vjust = -0.9, size = 3.5) +
-        labs(title = "Expected cumulative events at each analysis",
-             x = paste0("Calendar time (", info$time_units, ")"),
-             y = "Expected events") +
-        theme_minimal(base_size = 13)
-    }
+    build_design_plot(d, info, input$plot_type)
   })
 
   # --- tabular output -----------------------------------------------------

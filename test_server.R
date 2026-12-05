@@ -186,6 +186,40 @@ testServer(server, {
   session$setInputs(n_interim = 2L)
   ok("SSR returns NULL and shows k = 2 message when k = 3",
      is.null(ssr_result()) && grepl("k = 2", output$ssr_summary))
+
+  cat("\n=== 7. Reference scenario, Lachin-Foulkes, and bounds plots ===\n")
+  session$setInputs(
+    endpoint = "Time-to-event",
+    hr = 0.6, hr0 = 1, alpha = 0.025, power = 0.9,
+    n_interim = 2L, equal_spacing = TRUE,
+    timing_type = "Information-based",
+    testing = "two-sided asymmetric, non-binding",
+    sfu_name = "LDOF", sfl_name = "LDOF",
+    control_spec = "median", control_median = 6, eta = 0.01,
+    enroll_duration = 12, rampup = 6, minfup = 6, study_duration = 18,
+    adjust_var = "Vary enrollment rate (Lachin-Foulkes)",
+    plot_type = "bounds_z"
+  )
+  d_ref <- design_obj()
+  ok("reference scenario builds in server with test.type 4",
+     !is.null(d_ref) && identical(d_ref$test.type, 4L))
+  ok("reference scenario bounds and N/events within tolerance in server",
+     !is.null(d_ref) &&
+     all(abs(d_ref$upper$bound - c(3.7103, 2.5114, 1.9930)) < 0.001) &&
+     all(abs(d_ref$lower$bound - c(-0.69, 1.01, 1.993)) < 0.01) &&
+     abs(max(d_ref$N) - 296) / 296 <= 0.05 &&
+     abs(d_ref$n.I[d_ref$k] - 171) / 171 <= 0.05)
+  pl_z <- tryCatch(output$design_plot, error = function(e) e)
+  ok("reference scenario bounds_z plot renders",
+     !inherits(pl_z, "error") && !is.null(pl_z))
+  session$setInputs(plot_type = "bounds_p")
+  pl_p <- tryCatch(output$design_plot, error = function(e) e)
+  ok("reference scenario bounds_p plot renders",
+     !inherits(pl_p, "error") && !is.null(pl_p))
+
+  session$setInputs(rampup = 12)
+  ok("rampup >= enroll_duration returns NULL without crashing",
+     is.null(design_obj()))
 })
 
 cat("\nDone.\n")
